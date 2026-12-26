@@ -2,8 +2,6 @@
 
 # SecretBox macOS Beta Notes
 
-**English** · [简体中文](BETA_NOTES.zh-CN.md)
-
 ## Capture engine update (2026-11-26, source only — no new beta artifact)
 
 - One deterministic capture engine now drives Smart Preview, local save, editor reclassification and organization on macOS and iOS. Preview corrections are reapplied to the structured record; secondary secrets remain concealed fields.
@@ -105,4 +103,4 @@ The first round of the replanned `ROADMAP.md`. No new features; it closes leaks 
 
 ## Rollback
 
-`git stash && git clean -fd beta/` returns to the initial state (removes untracked files — use with care).
+To test an earlier build, use its saved archive or build the intended revision in a separate worktree. Git ignores `beta/`, so it cannot restore those archives. For cleanup, review `git status --short` and the contents of `beta/` separately. Remove only disposable files created by this build and preserve unrelated work.

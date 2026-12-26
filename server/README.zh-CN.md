@@ -1,10 +1,8 @@
-[English](../README.md) · **简体中文**
-
-**[English](README.md)** · **简体中文**
+[English](README.md) · **简体中文**
 
 # SecretBox 服务器
 
-## 开发状态——请先读这里
+## 未认证服务的部署限制
 
 服务器**没有认证**。能连上它的任何人都能调用每个接口，而 `/api/search` 会返回明文。在 `ROADMAP.md` 的认证阶段落地之前，有三道措施让默认部署不至于成为开放中继：
 
@@ -122,16 +120,16 @@ SECRETBOX_AGENT_NAME=claude-code
 
 ## 测试
 
+从仓库根目录运行。部分测试会整表删除数据，清除两个环境变量后 `tests/conftest.py` 会创建一次性数据库。
+
 ```bash
-cd server && python3 -m pytest tests
+(cd server && env -u DATABASE_URL -u SECRETBOX_TEST_DATABASE_URL python3 -m pytest tests)
 ```
 
-测试套件跑在一次性数据库上（`tests/conftest.py`），绝不触碰 `secretbox.db`——有若干测试会整表删除。上述红线由 `tests/test_redaction.py`（存储的自由文本与 AI 出口）和 `tests/test_hardening.py`（启动守卫、上游校验、限流、响应头）断言。
-
-解析器与搜索质量由 persona-200 套件度量，任一头条指标低于已记录的下限即失败：
+存储文本和 AI 出口选跑 `tests/test_redaction.py`，启动保护、上游校验、限流和响应头选跑 `tests/test_hardening.py`。改变解析或搜索行为时，另在临时目录运行带[质量下限的 persona-200](../TESTING.zh-CN.md#persona-200-场景套件服务器)。
 
 ```bash
-python3 server/scripts/run_persona_suite.py            # 写入 testsets/persona200/results_200.json 与 report.md
+python3 server/scripts/run_persona_suite.py --out-dir "$(mktemp -d)"
 ```
 
 ## 灌演示数据

@@ -57,8 +57,8 @@ The old roadmap's "Phase 2" maps to phases 3 and 4 here; its "Phase 3" items mov
 
 **Engineering**
 
-- CI (`.github/workflows/ci.yml`): server and MCP pytest, lint, persona-200 floors and an advisory dependency audit on Linux; macOS unit tests on every push. A nightly job runs the full macOS and iOS scripts, advisory.
-- `scripts/test-macos.sh` runs every UI test and refuses to start when one is missing from its list; `scripts/test.sh` also runs lint, the MCP tests and the persona floors.
+- CI (`.github/workflows/ci.yml`): server and MCP pytest, lint, persona-200 floors and an advisory dependency audit on Linux; macOS unit tests on pull requests and pushes to `main`. A nightly job runs the full macOS and iOS scripts, advisory.
+- `scripts/test-macos.sh` runs the listed UI tests and checks the list length against the source count. `scripts/test.sh` also runs lint, the MCP tests and the persona floors.
 - `ruff` is configured (`ruff.toml`) and the Python side is clean.
 - Server tests run against a throwaway database (`tests/conftest.py`).
 - The persona-200 suite has quality floors (`testsets/persona200/floors.json`).

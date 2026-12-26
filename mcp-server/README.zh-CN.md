@@ -1,4 +1,4 @@
-[English](../README.md) · **简体中文**
+[English](README.md) · **简体中文**
 
 # SecretBox MCP Server
 
@@ -39,7 +39,7 @@ Resolve with the SecretBox MCP server: get_credential(record_id="…") for redac
 
 - 引用只含 `record_id` + 脱敏元数据（名称/类型/用户名/连接地址），**明文与 secret 类字段绝不写入**。
 - agent 凭 `record_id` 直接调用 MCP 工具，无需模糊搜索——比用户描述"帮我找那个 redis 的密码"更快更准。
-- 若该记录 AI 访问级别仍为「禁止」，按钮会先弹确认框引导开放（开放即 `metadata_and_tools`）；否则 agent 看不到这条记录，引用无法解析。
+- 记录处于「禁止」时，确认「复制 AI 引用」只授予 `metadata`。复制工具保持禁用，直到用户单独选择 `metadata_and_tools`。
 - 单元测试覆盖：引用不含明文（`testAIReferenceIdentifiesRecordWithoutPlaintext` 等，SecretBoxAppModelTests）。
 
 - 所有响应经统一脱敏出口：密文字段白名单过滤 + **URI 内嵌凭据擦除**（`redis://user:pass@host` → `redis://user:[REDACTED]@host`，防止密码藏在 url 字段漏出）。
@@ -54,7 +54,7 @@ SecretBox macOS 应用（Beta 3 起非沙箱化）把 vault 以 JSON blob 存在
 service = Hendrix.SecretBox    account = localVault
 ```
 
-本服务通过 `security find-generic-password -s Hendrix.SecretBox -a localVault -w` 读取。首次访问 macOS 可能弹钥匙串授权，选 **"Always Allow"**。应用未装或从未保存过记录时，工具会返回友好提示。
+本服务通过 `security find-generic-password -s Hendrix.SecretBox -a localVault -w` 读取。macOS 弹出钥匙串授权时，先核对请求进程和账户。单元测试无需访问真实保险库。应用未装或从未保存过记录时，工具会返回友好提示。
 
 ## 接入
 
@@ -83,9 +83,10 @@ scripts/setup-mcp.sh --remove --all           # 移除注册
 ## 模糊需求评测
 
 ```bash
-python3 mcp-server/fuzzy_eval.py            # 构建测试库 → 5 条口语化指令 → 评分 → 还原
-python3 mcp-server/fuzzy_eval.py --keep-vault
+SECRETBOX_KEYCHAIN_ACCOUNT=secretbox-fuzzy-eval python3 mcp-server/fuzzy_eval.py
 ```
+
+仅在需要验证真实代理行为时运行。脚本和代理的 MCP 进程必须使用同一个专用测试账户。脚本会改写该钥匙串条目、使用剪贴板，并在结束时尝试恢复条目。
 
 用真实 agent（OpenCode）验证模糊表述下能否找到正确密码：正确性、剪贴板内容、
 权限过滤（被拒记录即使口语描述也返回 0 结果）、transcript 无明文、逐场景耗时。
@@ -93,8 +94,10 @@ python3 mcp-server/fuzzy_eval.py --keep-vault
 
 ## 延迟基准
 
+仅在测量性能时运行。基准会使用 macOS 钥匙串和剪贴板。请用合成数据，避免通过 `--real` 读取真实保险库。
+
 ```bash
-python3 mcp-server/bench_tools.py --real --sizes 50 200 1000 --iterations 10
+python3 mcp-server/bench_tools.py --sizes 50 200 1000
 ```
 
 实测（M 系列本机，2026-09）：每个工具调用的固定成本是 `security` 子进程约 21ms；
@@ -105,7 +108,7 @@ python3 mcp-server/bench_tools.py --real --sizes 50 200 1000 --iterations 10
 ## 测试
 
 ```bash
-python3 -m pytest mcp-server/test_secretbox_mcp.py   # 16 项协议 + 安全测试
+python3 -m pytest mcp-server/test_secretbox_mcp.py
 ```
 
 端到端（真实钥匙串条目 + 真实子进程）在 CI 外手动验证通过：search 响应不含明文、URL 凭据被擦除、copy_password 后 `pbpaste` 等于真实密码而响应中只有确认。

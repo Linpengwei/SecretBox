@@ -46,16 +46,23 @@
 
 ## 执行
 
+日常验证使用已入库的 `scenarios_200.json`，将报告和数据库写入临时目录。任一指标低于 `floors.json` 的下限即失败。
+
 ```bash
-# 1. 重新生成（可选；需要本机 claude/codex/opencode 已登录）
+python3 server/scripts/run_persona_suite.py --out-dir "$(mktemp -d)"
+```
+
+仅在任务涉及更新数据集时按需执行以下步骤。
+
+```bash
+# 重新生成原始场景（可选，需相应 CLI 已登录）
 ./testsets/persona200/generate.sh
 
-# 2. 校验合并
+# 原始场景有变化时，校验并合并
 python3 testsets/persona200/validate_merge.py
-
-# 3. 执行 200 场景套件并产出报告；任一头条指标低于 floors.json 的下限则以非零退出
-python3 server/scripts/run_persona_suite.py            # 加 --no-floors 可跳过下限检查
 ```
+
+需要刷新仓库中的 `results_200.json` 和 `report.md` 时，去掉 `--out-dir`，将 `--db` 指向新的临时数据库路径。执行器会删除指定路径上的已有文件。
 
 执行器以进程内 TestClient 运行服务端应用，使用一次性 SQLite 库（不触碰 `secretbox.db`），
 不配置外部 AI provider，因此走的是服务端确定性启发式路径，结果可复现。
@@ -65,7 +72,7 @@ python3 server/scripts/run_persona_suite.py            # 加 --no-floors 可跳�
 ## 质量下限（`floors.json`）
 
 `floors.json` 记录各头条指标不得跌破的下限；CI 与 `./scripts/test.sh` 都会执行这项检查。
-解析器与搜索的改动必须用这套语料来度量——删掉自由文本摘要看起来无害，
+改变服务端解析或搜索行为时用这套语料度量——删掉自由文本摘要看起来无害，
 实测却让语义检索命中从 166 掉到 85。指标有改进时就上调下限；绝不要为了让回归通过而下调。
 
 ## 最近一次实测结果（2026-11-25，启发式路径，阶段 0 止血之后）

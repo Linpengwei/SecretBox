@@ -2,21 +2,40 @@
 
 # Testing
 
-## Where each suite runs
+## Choose local checks
 
-| Suite | On every push (CI) | Locally |
-|---|---|---|
-| Server pytest | ✓ | `cd server && python3 -m pytest tests` |
-| MCP server pytest | ✓ | `cd mcp-server && python3 -m pytest test_secretbox_mcp.py` |
-| Lint (`ruff check .`) | ✓ | via `./scripts/test.sh` |
-| persona-200 with quality floors | ✓ | `python3 server/scripts/run_persona_suite.py` |
-| Dependency audit (pip-audit, advisory) | ✓ | — |
-| macOS unit tests (model + capture golden + TOTP engine) | ✓ | `./scripts/test-macos.sh` |
-| macOS view snapshots | — (baselines are machine-specific) | `./scripts/test-macos.sh` |
-| macOS UI tests | nightly, advisory | `./scripts/test-macos.sh` |
-| iOS simulator (unit + capture golden + 50-sample + 7 UI chains) | nightly, advisory | `./scripts/test-ios.sh` |
+Start with the behavior at risk. Combine rows for cross-component changes and expand coverage for regressions, release work or a requested full run. CI coverage does not set a minimum local suite.
 
-CI lives in `.github/workflows/` (`ci.yml`, `nightly.yml`). It was written in the phase 0 round and has not had a real run yet — the first push shows whether the hosted runners behave.
+| Change | Checks to run from the repository root |
+|---|---|
+| Docs or agent instructions only | Review the diff, links, commands and paired translations. Run `git diff --check`. No app build or pytest needed. |
+| Scripts or workflows | Check syntax and exercise the affected path with disposable inputs. Verify test selection against the source when changing a suite list. |
+| Python | Run Ruff on changed paths (`ruff check .` for repository-wide lint) and the relevant pytest cases below. |
+| App logic or UI | Select the affected model, TOTP or UI tests on the relevant platform. Use snapshots for layout and behavioral assertions for permissions, masking and clipboard actions. |
+| Capture or search | Run `CaptureParserGoldenTests` for Swift capture and model tests for app search. For server parsing or search run relevant pytest cases and [persona-200](#persona-200-scenario-suite-server). Shared corpus changes need both Swift and `test_capture_golden.py`. |
+| Security or shared contracts | Test both sides of the change, including allowed, denied, missing and leak cases as applicable. See [security coverage](#security-coverage). Keep quality floors and review snapshot changes. |
+
+### Focused runs
+
+For server tests install `server/requirements.txt`. Several tests delete entire tables. `server/tests/conftest.py` honors `SECRETBOX_TEST_DATABASE_URL` first, then `DATABASE_URL`. Clear both for the test process to get a disposable database. Narrow `tests` to a file or pytest node ID as needed.
+
+```bash
+(cd server && env -u DATABASE_URL -u SECRETBOX_TEST_DATABASE_URL python3 -m pytest tests)
+(cd mcp-server && python3 -m pytest test_secretbox_mcp.py)
+```
+
+Select a Swift suite or method with `-only-testing`. For iOS use `platform=iOS Simulator,name=iPhone 17` and `.derived-ios`. For the macOS classifier regression alone use `./scripts/test-sample-set-macos.sh`.
+
+```bash
+xcodebuild -project SecretBox/SecretBox.xcodeproj -scheme SecretBox \
+  -destination "platform=macOS,arch=$(uname -m)" -derivedDataPath .derived \
+  -parallel-testing-enabled NO test -only-testing:SecretBoxTests/TOTPEngineTests
+```
+
+### Automated coverage
+
+- [CI](.github/workflows/ci.yml) runs on pull requests and pushes to `main`. It checks Ruff, server and MCP pytest, persona-200 floors and the macOS model, capture and TOTP suites. The dependency audit is advisory.
+- [Nightly](.github/workflows/nightly.yml) runs the macOS and iOS scripts on a schedule or manual dispatch. Both jobs are advisory. The macOS script includes machine-specific snapshots and UI automation.
 
 ## macOS app
 
@@ -33,15 +52,15 @@ What it does:
 - runs `testDiverseFiftySampleSetPersistAndClassify` on its own
 - runs every UI test in `SecretBoxUITests` one by one
 - retries a UI test once if macOS automation times out
-- refuses to start if a test in `SecretBoxUITests.swift` is missing from its list (the list once held 3 of 14)
+- checks that the number of entries in `UI_TESTS` matches the test count in `SecretBoxUITests.swift`. Update the list when adding, renaming or removing tests. The count check cannot detect stale names.
 
 On macOS, 11 UI tests run and 3 are skipped: `testCaptureSaveSearchDetailCopyFlow`, `testCaptureWithOTPAuthShowsLiveCodeAndCopies` and `testReadOnlyPermissionLocksEditing` drive the iPhone navigation (back button, swipe scrolling) and run in the iOS script.
 
 **Test isolation.** A UI-test launch (`SECRETBOX_UI_TEST=1`) gets an in-memory vault and a private preferences suite, and the test hooks are compiled out of release builds. Before phase 0, the UI-tested app opened the real Keychain item and cleared it on every launch — verified: the UI-tested process carries `SECRETBOX_UI_TEST=1` but not `XCTestConfigurationFilePath`, which is what the old store selection keyed on. After the change, some thirty UI-test launches left the real vault item and the real preferences byte-for-byte unchanged.
 
-If you see `Sandbox restriction` or `testmanagerd.control was invalidated`, the app tests were blocked by the current execution environment. Run the script from a normal local Terminal or from Xcode.
+If `Sandbox restriction` or `testmanagerd.control was invalidated` blocks XCTest, retry in an available authorized Terminal or Xcode session. If that is unavailable, run independent checks and report the specific tests still unverified.
 
-Also quit any running SecretBox instance first: a second live instance of the same bundle ID (e.g. the Release app left open) confuses XCUITest's accessibility snapshots and makes the UI tests fail with element-matching errors.
+If UI element matches fail, check for another instance with the same bundle ID. A live app can confuse XCUITest. For a frozen debug session, stop it in Xcode (⌘.). Use `./scripts/kill-stale-secretbox.sh` only for abandoned sessions. It force-quits matching suspended processes, including ones paused at breakpoints.
 
 **Keep a few GB of disk free.** Each test run writes a result bundle of tens of MB under `.derived/Logs/Test/`. On a nearly full disk the run fails in misleading ways: `xcodebuild` dies with `Trace/BPT trap`, the database-backed suites fail with disk errors, and tests fail that have nothing wrong with them.
 
@@ -80,7 +99,7 @@ UI-test notes: sheets that hold text input get their keyboard dismissed (scroll 
 
 ## Snapshot baselines
 
-`SecretBoxTests/__Snapshots__/ViewSnapshotTests/`: `login-light`, `login-dark`, `editor-capture`, `menu-bar-capture`, `menu-bar-search`, `search-seeded`, `totp-code`, `totp-code-masked`, and `detail-secret-masked` (the detail pane's masked password row). A missing baseline is recorded and the test fails once; rerun to compare.
+`SecretBoxTests/__Snapshots__/ViewSnapshotTests/`: `login-light`, `login-dark`, `editor-capture`, `menu-bar-capture`, `menu-bar-search`, `search-seeded`, `totp-code`, `totp-code-masked`, and `detail-secret-masked` (the detail pane's masked password row). A missing baseline is recorded and the test fails once. Inspect the image before accepting it, then rerun to compare.
 
 ## Documentation screenshots
 
@@ -90,22 +109,18 @@ On 2026-11-26 `vault-main.png` and `quick-capture.png` were regenerated from iso
 
 ## persona-200 scenario suite (server)
 
-200 synthetic password-usage scenarios across six personas (SRE / developer / PM / designer / novice / admin). Runs the server app in-process against a throwaway SQLite DB:
+The suite runs 200 synthetic paste-and-search scenarios in-process against SQLite. For routine checks, put the database and reports in a fresh temporary directory. A metric below `testsets/persona200/floors.json` fails the run.
 
 ```bash
-python3 server/scripts/run_persona_suite.py
+python3 server/scripts/run_persona_suite.py --out-dir "$(mktemp -d)"
 ```
 
-Writes `testsets/persona200/results_200.json` and `report.md`, and fails when a headline metric is below `testsets/persona200/floors.json` (`--no-floors` skips the check). See `testsets/persona200/README.md` for the dataset schema, generator split, and the latest findings.
+Omit `--out-dir` only to refresh the tracked `results_200.json` and `report.md` in [testsets/persona200](testsets/persona200/README.md). The runner also leaves a database there. An explicit `--db` path is deleted before use. Use only disposable paths. A diagnostic run with `--no-floors` cannot establish that the floors passed.
 
-## Server tests and your database
-
-`server/tests/conftest.py` points the suite at a throwaway database and accepts the development keys. Several tests delete whole tables; before phase 0 they did that to `server/secretbox.db`. Do not override `DATABASE_URL` with a database you care about.
-
-## Full project
+## Combined regression
 
 ```bash
-./scripts/test.sh
+env -u DATABASE_URL -u SECRETBOX_TEST_DATABASE_URL ./scripts/test.sh
 ```
 
-macOS suite, lint, server and MCP pytest, and the persona-200 floors.
+This already runs the macOS script, lint when available, server and MCP pytest, and persona-200 with floors. Check the log for skipped lint. Run `./scripts/test-ios.sh` separately for iOS coverage.

@@ -164,17 +164,17 @@ python3 scripts/seed_demo.py # 可选：灌入演示数据
 
 ## 测试
 
+[按改动选择本地验证](TESTING.zh-CN.md#按改动选择本地验证)。CI 在 PR 和推送到 `main` 时运行。需要较大范围的本地回归时使用以下脚本，首条命令清除数据库环境变量以便服务端测试使用一次性数据库。
+
 ```bash
-./scripts/test.sh            # macOS 应用测试、Python lint、服务器与 MCP pytest、persona-200 下限
-./scripts/test-macos.sh      # macOS 全量（单元 + 50 样本回归 + 快照 + 全部 UI 测试）
-./scripts/test-ios.sh        # iOS 模拟器（单元 + 50 样本回归 + 7 条 UI 冒烟链路）
+env -u DATABASE_URL -u SECRETBOX_TEST_DATABASE_URL ./scripts/test.sh  # macOS、可用的 lint、服务端与 MCP pytest、persona-200 下限
+./scripts/test-macos.sh      # 仅 macOS，含快照和 UI 测试
+./scripts/test-ios.sh        # iOS 模拟器，含 UI 冒烟测试
 ```
 
-服务器：`cd server && python3 -m pytest tests`（一次性数据库——绝不是你自己的）；MCP：`cd mcp-server && python3 -m pytest test_secretbox_mcp.py`；Lint：`ruff check .`。每次 push 时 CI 会跑服务器、MCP 与 macOS 单元套件。详见 [TESTING.zh-CN.md](TESTING.zh-CN.md)。
+## 安全模型
 
-## 安全模型（改动前必读）
-
-完整定义见 [server/README.zh-CN.md](server/README.zh-CN.md)，要点：
+改变密钥处理行为时，核对受影响的[服务端安全规则](server/README.zh-CN.md#安全模型)或 [MCP 权限](mcp-server/README.zh-CN.md#安全模型核心承诺)。
 
 - **AI 看到的是白名单，不是脱敏。** 模型只会收到显式允许清单（与 MCP 服务器共用）上的元数据字段，外加清洗过的名称、备注和标签。原始粘贴文本绝不进入 prompt；模型的输出在写回前按同样规则过滤
 - 为搜索保留的自由文本在入库前会被清洗：去掉 URI 凭据，抹掉机密级 `key: value` 与自然语句短语的取值，移除已知密钥的各种编码形态
@@ -203,7 +203,7 @@ docs/screenshots/     # 由 DocsScreenshotsTests 重新生成
 
 ## 文档
 
-- [ROADMAP.zh-CN.md](ROADMAP.zh-CN.md) — 阶段规划与进度（阶段 0 已完成；下一步阶段 1：统一的捕获引擎）
+- [ROADMAP.zh-CN.md](ROADMAP.zh-CN.md) — 阶段规划、验收条件与进度
 - [TESTING.zh-CN.md](TESTING.zh-CN.md) — 测试矩阵与运行方式
 - [BETA_NOTES.zh-CN.md](BETA_NOTES.zh-CN.md) — 内测说明与变更记录
 - [AGENTS.zh-CN.md](AGENTS.zh-CN.md) — 代码贡献约定与安全不变量

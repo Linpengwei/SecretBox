@@ -2,7 +2,7 @@
 
 # SecretBox Server
 
-## Development state — read this first
+## Deployment limits for the unauthenticated server
 
 The server has **no authentication**. Every endpoint is open to whoever can reach it, and `/api/search` returns plaintext. Until the auth phase of `ROADMAP.md` lands, three things keep the default deployment from being an open relay:
 
@@ -120,16 +120,16 @@ Reports are fire-and-forget (daemon thread, 2s timeout), carry no secrets (actio
 
 ## Tests
 
+Run from the repository root. Several tests delete whole tables. Clearing both overrides lets `tests/conftest.py` create a disposable database.
+
 ```bash
-cd server && python3 -m pytest tests
+(cd server && env -u DATABASE_URL -u SECRETBOX_TEST_DATABASE_URL python3 -m pytest tests)
 ```
 
-The suite runs against a throwaway database (`tests/conftest.py`) and never touches `secretbox.db` — several tests delete whole tables. The red lines above are asserted in `tests/test_redaction.py` (stored free text and AI egress) and `tests/test_hardening.py` (startup guard, upstream validation, limits, headers).
-
-Parser and search quality are measured by the persona-200 suite, which fails when a headline metric drops below its recorded floor:
+Select `tests/test_redaction.py` for stored text and AI egress or `tests/test_hardening.py` for startup, upstream validation, limits and headers. For parser or search behavior changes, also run [persona-200 with quality floors](../TESTING.md#persona-200-scenario-suite-server) in a temporary directory.
 
 ```bash
-python3 server/scripts/run_persona_suite.py            # writes testsets/persona200/results_200.json and report.md
+python3 server/scripts/run_persona_suite.py --out-dir "$(mktemp -d)"
 ```
 
 ## Seed demo data

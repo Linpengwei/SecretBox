@@ -139,4 +139,4 @@ open /Applications/SecretBox.app
 
 ## 回滚
 
-如需回到初始状态：`git stash && git clean -fd beta/`（注意会移除未跟踪文件，谨慎执行）。
+要验证旧版本，可使用保留的归档，或在独立工作树中构建目标版本。Git 忽略 `beta/`，无法恢复其中的归档。清理时分别查看 `git status --short` 与 `beta/` 的内容，只移除本次构建产生且可丢弃的文件，保留其他工作。

@@ -1,8 +1,6 @@
-**English** · [简体中文](../README.zh-CN.md)
+**English** · [简体中文](README.zh-CN.md)
 
 # SecretBox MCP Server
-
-**English** · [简体中文](README.zh-CN.md)
 
 Exposes SecretBox vault queries to MCP (Model Context Protocol) agent CLIs: Claude Code / Claude Desktop, OpenAI Codex CLI, OpenCode.
 
@@ -38,7 +36,7 @@ Resolve with the SecretBox MCP server: get_credential(record_id="…") for redac
 
 - The reference carries only the `record_id` + redacted metadata; plaintext and secret-class fields are never written.
 - The agent resolves by `record_id` directly — faster and more precise than fuzzy search.
-- If the record's AI access is still "denied", the button offers a confirmation dialog first (enabling grants `metadata_and_tools`); otherwise the agent cannot see the record and the reference is unresolvable.
+- For a denied record, confirming “Copy AI reference” grants only `metadata`. Copy tools stay disabled until the user separately selects `metadata_and_tools`.
 - Unit-tested: the reference never contains plaintext (`testAIReferenceIdentifiesRecordWithoutPlaintext` in SecretBoxAppModelTests).
 
 - All responses pass through a unified redaction exit: secret-class field whitelist filtering + **embedded-credential URL scrubbing** (`redis://user:pass@host` → `redis://user:[REDACTED]@host`).
@@ -47,7 +45,7 @@ Resolve with the SecretBox MCP server: get_credential(record_id="…") for redac
 
 ## Data source
 
-The SecretBox macOS app (non-sandboxed since Beta 3) stores the vault as a JSON blob in the **login Keychain** (service/account configurable via env). Reading it may prompt once for keychain access — choose "Always Allow".
+The SecretBox macOS app (non-sandboxed since Beta 3) stores the vault as a JSON blob in the **login Keychain** (service/account configurable via env). If macOS prompts for Keychain access, check the requesting process and account before granting access. Unit tests need no access to the real vault.
 
 Env overrides (strictly allowlisted):
 
@@ -56,15 +54,23 @@ Env overrides (strictly allowlisted):
 
 ## Setup
 
-Run the registrar to configure Claude Code / Claude Desktop / Codex / OpenCode (backs up existing configs):
+Run from the repository root with the desired client flag (`--claude-code`, `--claude-desktop`, `--codex` or `--opencode`). The registrar backs up existing configs. This example configures Codex.
 
 ```bash
-./scripts/setup-mcp.sh
+./scripts/setup-mcp.sh --codex
 ```
 
 ## Tests & benchmarks
 
+Run the protocol and security tests from the repository root.
+
 ```bash
-python3 -m pytest test_secretbox_mcp.py   # 29 tests incl. the security red lines
-python3 bench_tools.py --real             # latency benchmarks
+python3 -m pytest mcp-server/test_secretbox_mcp.py
+```
+
+Run evaluations only when testing agent behavior or measuring latency. Both use the macOS Keychain and clipboard. For fuzzy evaluation, use the same dedicated test account in the script and the agent's MCP process. The script replaces its contents and attempts to restore them afterward. For benchmarks, use synthetic sizes and leave out `--real`.
+
+```bash
+SECRETBOX_KEYCHAIN_ACCOUNT=secretbox-fuzzy-eval python3 mcp-server/fuzzy_eval.py
+python3 mcp-server/bench_tools.py --sizes 50 200 1000
 ```

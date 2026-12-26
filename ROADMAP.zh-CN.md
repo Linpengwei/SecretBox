@@ -57,8 +57,8 @@
 
 **工程**
 
-- CI（`.github/workflows/ci.yml`）：Linux 上跑服务器与 MCP 的 pytest、lint、persona-200 下限和仅供参考的依赖审计；每次 push 跑 macOS 单元测试。每夜任务跑完整的 macOS 与 iOS 脚本，仅供参考。
-- `scripts/test-macos.sh` 跑每一个 UI 测试，缺一个就拒绝启动；`scripts/test.sh` 还会跑 lint、MCP 测试和 persona 下限。
+- CI（`.github/workflows/ci.yml`）：Linux 上跑服务器与 MCP 的 pytest、lint、persona-200 下限和仅供参考的依赖审计；PR 和推送到 `main` 时跑 macOS 单元测试。每夜任务跑完整的 macOS 与 iOS 脚本，仅供参考。
+- `scripts/test-macos.sh` 跑清单里的 UI 测试，并核对清单与源码中的用例数量。`scripts/test.sh` 还会跑 lint、MCP 测试和 persona 下限。
 - 配置了 `ruff`（`ruff.toml`），Python 侧已清零。
 - 服务器测试跑在一次性数据库上（`tests/conftest.py`）。
 - persona-200 套件有了质量下限（`testsets/persona200/floors.json`）。
