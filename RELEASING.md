@@ -30,6 +30,31 @@ gh attestation verify "$file" --bundle provenance.json \
 - **Server** requires Bash, Docker Engine 28+ and Compose 2.20+. [Unpack and start the kit](DEPLOYMENT.md#verify-a-server-bundle). Docker downloads the pinned image and dependencies on first use. The default address is local to this machine.
 - **Upgrading** starts with a [verified local backup](README.md#back-up-a-local-vault) or [server restore drill](DEPLOYMENT.md#back-up-and-test-a-restore). Keep the previous app, installer and backups. [Upgrade notes](BETA_NOTES.md) cover older builds. Never try a downgrade against the only copy of a vault.
 
+## Try a rehearsal build
+
+If the installers are not yet on the Releases page, sign in to GitHub and open a successful manual run on `main` in [Actions](https://github.com/Linpengwei/SecretBox/actions/workflows/release.yml). Download the **Artifacts** entry starting with `secretbox-v` within 14 days. Extract it into a new folder. Use the included files directly. Links in `RELEASE.md` preview the future release. This build comes from `main`, even if the filename includes a proposed version tag.
+
+Alternatively, run this in a fresh directory with an authenticated GitHub CLI. It downloads the latest successful rehearsal under `SecretBox-download/`, verifies the signed manifest against that run's commit and checks both installers. On Linux replace `shasum -a 256` with `sha256sum`. If the download expired, [build from source](README.md#build-from-source).
+
+```sh
+(
+  set -eu
+  repo=Linpengwei/SecretBox
+  run=$(gh run list -R "$repo" --workflow release.yml --branch main --event workflow_dispatch \
+    --status success --limit 1 --json databaseId --jq '.[0].databaseId')
+  test -n "$run"
+  test "$run" != null
+  revision=$(gh run view "$run" -R "$repo" --json headSha --jq .headSha)
+  mkdir SecretBox-download
+  gh run download "$run" -R "$repo" -p 'secretbox-v*' -D SecretBox-download
+  cd SecretBox-download/secretbox-v*
+  gh attestation verify SHA256SUMS --repo "$repo" --bundle provenance.json \
+    --signer-workflow "$repo/.github/workflows/release.yml" \
+    --source-digest "$revision" --source-ref refs/heads/main
+  shasum -a 256 -c SHA256SUMS
+)
+```
+
 ## Rehearse a release
 
 Maintainers can run [Release](https://github.com/Linpengwei/SecretBox/actions/workflows/release.yml) on `main` with a proposed tag. The example version is illustrative. A rehearsal creates build artifacts and [signed GitHub provenance](https://docs.github.com/en/actions/how-tos/secure-your-work/use-artifact-attestations/use-artifact-attestations) without creating a Git tag or a GitHub Release.

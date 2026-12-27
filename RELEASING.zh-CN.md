@@ -30,6 +30,31 @@ gh attestation verify "$file" --bundle provenance.json \
 - **服务端** 需要 Bash、Docker Engine 28 及以上和 Compose 2.20 及以上。按指南[解压并启动服务](DEPLOYMENT.zh-CN.md#校验服务端安装包)。首次构建时 Docker 会下载已锁定的镜像和依赖，默认仅本机可访问。
 - **升级前**先[验证本地备份](README.zh-CN.md#备份本地密码库)或[演练服务端恢复](DEPLOYMENT.zh-CN.md#备份并演练恢复)。保留原应用、安装包和备份。旧版兼容范围见[升级说明](BETA_NOTES.zh-CN.md)。请勿在唯一的密码库副本上尝试降级。
 
+## 下载演练包
+
+正式下载页还没有所需安装包时，登录 GitHub，在 [Actions](https://github.com/Linpengwei/SecretBox/actions/workflows/release.yml) 选择 `main` 上一次成功的手动运行。14 天内下载 **Artifacts** 中名字以 `secretbox-v` 开头的合集，解压到新目录。直接使用里面的安装文件。`RELEASE.md` 中的链接用于预览未来的发布页。即使文件名带有拟用的标签，演练包的来源也是 `main`。
+
+也可以在新目录使用已登录的 GitHub CLI 执行下面的命令。它会下载最近一次成功的演练合集到 `SecretBox-download/`，按该次提交验证签名清单，再校验两个安装文件。Linux 请把 `shasum -a 256` 换成 `sha256sum`。下载过期后可[从源码构建](README.zh-CN.md#从源码构建)。
+
+```sh
+(
+  set -eu
+  repo=Linpengwei/SecretBox
+  run=$(gh run list -R "$repo" --workflow release.yml --branch main --event workflow_dispatch \
+    --status success --limit 1 --json databaseId --jq '.[0].databaseId')
+  test -n "$run"
+  test "$run" != null
+  revision=$(gh run view "$run" -R "$repo" --json headSha --jq .headSha)
+  mkdir SecretBox-download
+  gh run download "$run" -R "$repo" -p 'secretbox-v*' -D SecretBox-download
+  cd SecretBox-download/secretbox-v*
+  gh attestation verify SHA256SUMS --repo "$repo" --bundle provenance.json \
+    --signer-workflow "$repo/.github/workflows/release.yml" \
+    --source-digest "$revision" --source-ref refs/heads/main
+  shasum -a 256 -c SHA256SUMS
+)
+```
+
 ## 演练发布
 
 维护者可以在 `main` 上运行 [Release](https://github.com/Linpengwei/SecretBox/actions/workflows/release.yml)，输入拟用标签。以下版本仅为示例。演练会生成构建文件及 [GitHub 签名来源证明](https://docs.github.com/en/actions/how-tos/secure-your-work/use-artifact-attestations/use-artifact-attestations)，不会创建 Git 标签或公开发布 GitHub Release。

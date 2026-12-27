@@ -19,6 +19,8 @@ The Apple app works offline without a server, provider key or AI client. For dow
 | Mac with Apple silicon or Intel, macOS 26+ | `SecretBox-<tag>-macos-universal.dmg` | [Verify](RELEASING.md#verify-a-download), open the DMG and drag SecretBox into Applications. Eject the image and open the app. |
 | Optional private server | `secretbox-server-<tag>.tar.gz` | [Verify and unpack the kit](DEPLOYMENT.md#verify-a-server-bundle). Run `./scripts/secretbox up` from its directory. |
 
+**Trying a build before publication?** Sign in to GitHub, open the [Release workflow](https://github.com/Linpengwei/SecretBox/actions/workflows/release.yml) and choose a successful manual run on `main`. Under **Artifacts**, download `secretbox-v…` and unzip it. The [rehearsal kit](RELEASING.md#try-a-rehearsal-build) includes both installers and their signed provenance for 14 days.
+
 Check the signing status in the release notes. An ad-hoc preview has no Apple notarization. If macOS blocks it, keep system protections on and build from reviewed source. The generated **Source code** archives are for contributors.
 
 ### Build from source

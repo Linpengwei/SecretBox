@@ -19,6 +19,8 @@ Apple 客户端可独立离线使用，无需服务端、模型密钥或 AI 客�
 | Mac，Apple 芯片或 Intel，macOS 26 及以上 | `SecretBox-<标签>-macos-universal.dmg` | [校验文件](RELEASING.zh-CN.md#校验下载文件)，打开 DMG，将 SecretBox 拖进“应用程序”。推出磁盘映像，再打开应用。 |
 | 私有服务端，按需安装 | `secretbox-server-<标签>.tar.gz` | [校验并解压安装包](DEPLOYMENT.zh-CN.md#校验服务端安装包)，在解压目录运行 `./scripts/secretbox up`。 |
 
+**发布页还没有所需版本时**，登录 GitHub，打开 [Release 工作流](https://github.com/Linpengwei/SecretBox/actions/workflows/release.yml)，选择 `main` 上一次成功的手动运行。在 **Artifacts** 下载 `secretbox-v…` 并解压。[演练合集](RELEASING.zh-CN.md#下载演练包)包含两端安装包和签名来源证明，可下载 14 天。
+
 请先看发布说明中的签名状态。使用临时签名的预发行版没有经过 Apple 公证。如果 macOS 阻止打开，请保留系统保护，改用已审查的源码构建。GitHub 自动生成的 **Source code** 压缩包供开发者使用。
 
 ### 从源码构建
