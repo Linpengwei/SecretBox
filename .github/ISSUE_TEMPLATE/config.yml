@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security or privacy concern · 安全或隐私问题
+    url: https://github.com/Linpengwei/SecretBox/blob/main/SECURITY.md
+    about: Read how to request a private channel. 请勿在公开问题中披露漏洞细节。

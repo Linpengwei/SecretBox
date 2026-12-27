@@ -2,16 +2,26 @@
 .DS_Store
 .derived/
 .derived-ios/
+**/__Snapshots__/**/*-failed.png
 
 # Python
 __pycache__/
 *.pyc
 *.pyo
 .pytest_cache/
+.venv/
+.ruff_cache/
 
 # Environment
 .env
+.env.*
+!.env.example
 *.env
+*.token
+*.keys.json
+**/keys/instance.json
+.secretbox/
+backups/
 
 # IDE
 .idea/
@@ -25,7 +35,13 @@ __pycache__/
 default.profraw
 
 # Local databases and beta artifacts — never commit; a fresh DB is created on startup
-server/secretbox.db
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+SecretBox-????-??-??*.json
 server/data/
 
 # Distribution artifacts

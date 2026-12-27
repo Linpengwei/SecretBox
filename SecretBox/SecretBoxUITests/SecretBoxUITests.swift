@@ -9,27 +9,26 @@ final class SecretBoxUITests: XCTestCase {
     /// focus without an app-activation dance).
     private func activate(_ element: XCUIElement) {
         #if os(iOS)
-        element.tap()
+        // Wait through presentation transitions and hold touch-down for a
+        // few frames, even when the simulator is rendering slowly on CI.
+        XCTAssertTrue(element.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        element.press(forDuration: 0.12)
         #else
         element.click()
         #endif
     }
 
-    /// Menu-bar tests exercise a macOS-only surface; on the iPhone simulator
-    /// they render the side-by-side test panel at an unusable width.
-    private func skipUnlessMacOS() throws {
+    /// The compact toolbar groups adjacent items in one glass control.
+    /// Tap the center of the requested item once after the browser is active.
+    private func openFromBrowserToolbar(_ id: String, in app: XCUIApplication) {
         #if os(iOS)
-        throw XCTSkip("Menu-bar surface is macOS-only")
-        #endif
-    }
-
-    /// Three flows drive the iPhone navigation: a pushed detail with a back
-    /// button, and swipe gestures to scroll. The macOS layout keeps the detail
-    /// pane inline, so they are skipped there until they are adapted — they
-    /// run in scripts/test-ios.sh.
-    private func skipUnlessIOS() throws {
-        #if os(macOS)
-        throw XCTSkip("iPhone navigation flow; the macOS layout has no pushed detail to go back from")
+        let button = app.navigationBars["SecretBox"].buttons[id]
+        XCTAssertTrue(button.wait(for: \.isHittable, toEqual: true, timeout: 8))
+        button.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        #else
+        let button = app.buttons[id].firstMatch
+        XCTAssertTrue(button.waitForExistence(timeout: 8))
+        activate(button)
         #endif
     }
 
@@ -99,25 +98,20 @@ final class SecretBoxUITests: XCTestCase {
         add(attachment)
     }
 
-    func testLoginFlowOpensDashboard() throws {
+    func testUnlockFlowOpensDashboard() throws {
         let app = XCUIApplication()
         app.launchEnvironment["SECRETBOX_UI_TEST"] = "1"
         app.launchEnvironment["SECRETBOX_UI_TEST_AUTH"] = "logged_out"
         app.launch()
 
-        let usernameField = app.textFields["login.username"]
-        XCTAssertTrue(usernameField.waitForExistence(timeout: 5))
-        activate(usernameField)
-        usernameField.typeText("ops")
+        let unlock = app.buttons["lock.unlock"]
+        XCTAssertTrue(unlock.waitForExistence(timeout: 5))
+        activate(unlock)
 
-        let passwordField = app.secureTextFields["login.password"]
-        XCTAssertTrue(passwordField.waitForExistence(timeout: 5))
-        activate(passwordField)
-        passwordField.typeText("secret")
-
-        let signInButton = app.buttons["login.signIn"]
-        XCTAssertTrue(signInButton.waitForExistence(timeout: 5))
-        activate(signInButton)
+        openFromBrowserToolbar("toolbar.lock", in: app)
+        XCTAssertTrue(unlock.waitForExistence(timeout: 5))
+        XCTAssertFalse(app.textFields["dashboard.searchField"].exists)
+        activate(unlock)
 
         XCTAssertTrue(app.textFields["dashboard.searchField"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.buttons["dashboard.capture"].waitForExistence(timeout: 5))
@@ -149,14 +143,14 @@ final class SecretBoxUITests: XCTestCase {
         waitForExpectations(timeout: 5)
     }
 
+    #if os(macOS)
     func testMenuBarSmokeFlowCanSaveAndOpenDashboard() throws {
-        try skipUnlessMacOS()
         let app = XCUIApplication()
         app.launchEnvironment["SECRETBOX_UI_TEST"] = "1"
         app.launchEnvironment["SECRETBOX_UI_TEST_AUTH"] = "logged_in"
         app.launchEnvironment["SECRETBOX_UI_TEST_MENU_BAR"] = "1"
         app.launchEnvironment["SECRETBOX_UI_TEST_AUTO_SAVE_PASTED_TEXT"] = "1"
-        app.launchEnvironment["SECRETBOX_UI_TEST_PASTED_TEXT"] = "redis://cache.internal:6379"
+        app.launchEnvironment["SECRETBOX_UI_TEST_PASTED_TEXT"] = "redis://:demo-only@cache.internal:6379"
         app.launch()
 
         let dashboardButton = app.buttons["menubar.dashboard"]
@@ -166,23 +160,18 @@ final class SecretBoxUITests: XCTestCase {
         let searchField = app.textFields["dashboard.searchField"]
         XCTAssertTrue(searchField.waitForExistence(timeout: 5))
 
-        let selectedResult = app.buttons.matching(identifier: "selected-result").firstMatch
+        let selectedResult = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@ AND selected == 1", "results.row.")).firstMatch
         XCTAssertTrue(selectedResult.waitForExistence(timeout: 5))
 
         let detailTitle = app.staticTexts["detail.title"]
         XCTAssertTrue(detailTitle.waitForExistence(timeout: 5))
 
-        // A credential-less redis URI is titled after its host (see
-        // `deriveRecordName`). The expectation used to say "REDIS" here, which
-        // the parser has not produced for a long time — the test then failed
-        // on every run and was written off as flaky.
         let predicate = NSPredicate(format: "value == %@", "REDIS cache.internal")
         expectation(for: predicate, evaluatedWith: detailTitle)
         waitForExpectations(timeout: 5)
     }
 
     func testMenuBarPreviewCanEditAndSaveLocally() throws {
-        try skipUnlessMacOS()
         let app = XCUIApplication()
         app.launchEnvironment["SECRETBOX_UI_TEST"] = "1"
         app.launchEnvironment["SECRETBOX_UI_TEST_AUTH"] = "logged_in"
@@ -214,7 +203,6 @@ final class SecretBoxUITests: XCTestCase {
     }
 
     func testMenuBarPreviewFieldOverrideCanSaveEditedHost() throws {
-        try skipUnlessMacOS()
         let app = XCUIApplication()
         app.launchEnvironment["SECRETBOX_UI_TEST"] = "1"
         app.launchEnvironment["SECRETBOX_UI_TEST_AUTH"] = "logged_in"
@@ -247,7 +235,6 @@ final class SecretBoxUITests: XCTestCase {
     }
 
     func testMenuBarPreviewFieldsCanExpand() throws {
-        try skipUnlessMacOS()
         let app = XCUIApplication()
         app.launchEnvironment["SECRETBOX_UI_TEST"] = "1"
         app.launchEnvironment["SECRETBOX_UI_TEST_AUTH"] = "logged_in"
@@ -273,11 +260,14 @@ final class SecretBoxUITests: XCTestCase {
     /// Searches from the menu bar and presses ↩: the selected record's
     /// password must land on the clipboard (through the permission gates).
     func testMenuBarSearchCopiesSeededPasswordOnReturn() throws {
-        try skipUnlessMacOS()
         #if canImport(AppKit)
+        let name = "Hendrix.SecretBox.uitests.\(UUID().uuidString)"
+        let board = NSPasteboard(name: NSPasteboard.Name(name))
+        defer { board.releaseGlobally() }
         let app = launchApp(extraEnvironment: [
             "SECRETBOX_UI_TEST_MENU_BAR": "1",
             "SECRETBOX_UI_TEST_MENU_BAR_MODE": "search",
+            "SECRETBOX_UI_TEST_PASTEBOARD": name,
         ])
 
         let searchField = app.textFields["menubar.search.field"]
@@ -294,7 +284,7 @@ final class SecretBoxUITests: XCTestCase {
 
         var copied = false
         for _ in 0..<20 {
-            if NSPasteboard.general.string(forType: .string) == "seed-secret-db" {
+            if board.string(forType: .string) == "seed-secret-db" {
                 copied = true
                 break
             }
@@ -307,7 +297,6 @@ final class SecretBoxUITests: XCTestCase {
     /// ⌘↩ from the quick-access list reveals the selected record in the main
     /// window instead of copying.
     func testMenuBarSearchOpensRecordInDashboardOnCommandReturn() throws {
-        try skipUnlessMacOS()
         let app = launchApp(extraEnvironment: [
             "SECRETBOX_UI_TEST_MENU_BAR": "1",
             "SECRETBOX_UI_TEST_MENU_BAR_MODE": "search",
@@ -332,7 +321,6 @@ final class SecretBoxUITests: XCTestCase {
 
     /// ⌘↩ in capture mode saves the prefilled paste without clicking 保存.
     func testMenuBarCaptureSavesWithCommandReturn() throws {
-        try skipUnlessMacOS()
         let app = launchApp(extraEnvironment: [
             "SECRETBOX_UI_TEST_MENU_BAR": "1",
             "SECRETBOX_UI_TEST_PASTED_TEXT": "redis://default:RedisProd#2026@redis-prod.internal:6379/0 env=prod service=order-cache",
@@ -353,32 +341,69 @@ final class SecretBoxUITests: XCTestCase {
         XCTAssertFalse(app.otherElements["menubar.preview"].exists, "the preview must clear after the save")
     }
 
+    #endif
+
     func testQuickCaptureSheetCanOpen() throws {
         let app = XCUIApplication()
         app.launchEnvironment["SECRETBOX_UI_TEST"] = "1"
         app.launchEnvironment["SECRETBOX_UI_TEST_AUTH"] = "logged_in"
         app.launch()
 
-        let captureButton = app.buttons["dashboard.capture"]
-        XCTAssertTrue(captureButton.waitForExistence(timeout: 5))
-        activate(captureButton)
+        openFromBrowserToolbar("dashboard.capture", in: app)
 
         XCTAssertTrue(app.textViews["capture.paste"].waitForExistence(timeout: 15))
         XCTAssertTrue(app.buttons["capture.save"].waitForExistence(timeout: 15))
     }
 
-    // MARK: - Phase 1 iOS smoke chains (capture → search → detail → copy)
+    func testPrefilledCaptureHidesTheOriginalUntilEdited() {
+        let app = launchApp(extraEnvironment: [
+            "SECRETBOX_UI_TEST_CAPTURE_SHEET": "1",
+            "SECRETBOX_UI_TEST_PASTED_TEXT": "service=Example username=test password=DemoSecret!25",
+        ])
+        defer { app.terminate() }
+        let show = app.buttons["capture.show"]
+        let source = app.textViews["capture.paste"]
+        XCTAssertTrue(show.waitForExistence(timeout: 8))
+        XCTAssertFalse(source.exists)
+        activate(show)
+        XCTAssertTrue(source.waitForExistence(timeout: 5))
+        let hide = app.buttons["capture.hide"]
+        XCTAssertTrue(hide.waitForExistence(timeout: 5))
+        activate(hide)
+        let concealed = show.waitForExistence(timeout: 5)
+        if !concealed { snap(app, "capture-concealment") }
+        XCTAssertTrue(concealed)
+        XCTAssertFalse(source.exists)
+    }
+
+    func testCreateManualCredentialAndGeneratePassword() throws {
+        let app = launchApp()
+        defer { app.terminate() }
+        openFromBrowserToolbar("dashboard.capture", in: app)
+        let manual = app.buttons["capture.manual"]
+        XCTAssertTrue(manual.waitForExistence(timeout: 8))
+        activate(manual)
+        let generate = app.buttons["entry.generate"]
+        XCTAssertTrue(generate.waitForExistence(timeout: 5))
+        activate(generate)
+        XCTAssertTrue(generate.waitForNonExistence(timeout: 5))
+        let save = app.buttons["entry.save"]
+        XCTAssertTrue(save.waitForExistence(timeout: 5))
+        activate(save)
+        XCTAssertTrue(save.waitForNonExistence(timeout: 8))
+        XCTAssertTrue(app.buttons["detail.copyPassword"].waitForExistence(timeout: 8))
+    }
+
+    #if os(iOS)
+    // MARK: - Compact navigation
 
     /// Roadmap phase-1 acceptance flow: paste capture → save → search →
     /// detail → copy password, end to end on a compact-width device.
     func testCaptureSaveSearchDetailCopyFlow() throws {
-        try skipUnlessIOS()
         let app = launchApp()
         defer { app.terminate() }
 
-        let captureButton = app.buttons["dashboard.capture"]
-        XCTAssertTrue(captureButton.waitForExistence(timeout: 5))
-        activate(captureButton)
+        openFromBrowserToolbar("dashboard.capture", in: app)
 
         let pasteEditor = app.textViews["capture.paste"]
         XCTAssertTrue(pasteEditor.waitForExistence(timeout: 5))
@@ -424,13 +449,10 @@ final class SecretBoxUITests: XCTestCase {
     /// Phase-MP chain: pasting credentials with an `otpauth://` URI captures
     /// the TOTP seed, and the detail page renders the live verification code.
     func testCaptureWithOTPAuthShowsLiveCodeAndCopies() throws {
-        try skipUnlessIOS()
         let app = launchApp()
         defer { app.terminate() }
 
-        let captureButton = app.buttons["dashboard.capture"]
-        XCTAssertTrue(captureButton.waitForExistence(timeout: 5))
-        activate(captureButton)
+        openFromBrowserToolbar("dashboard.capture", in: app)
 
         let pasteEditor = app.textViews["capture.paste"]
         XCTAssertTrue(pasteEditor.waitForExistence(timeout: 5))
@@ -442,28 +464,43 @@ final class SecretBoxUITests: XCTestCase {
         scrollTo(saveButton, in: app)
         activate(saveButton)
 
-        // Saving auto-selects the record: the detail pushes and renders the
-        // live verification code from the captured seed.
+        // Wait for the sheet to finish dismissing before interacting with
+        // the detail. A SwiftUI transition can expose both accessibility trees.
+        XCTAssertTrue(saveButton.waitForNonExistence(timeout: 8))
+        // The detail pushes and renders the live code from the captured seed.
         let totpCode = app.staticTexts["detail.totpCode"]
-        XCTAssertTrue(totpCode.waitForExistence(timeout: 8), "detail must render the live verification code")
+        let rendered = totpCode.waitForExistence(timeout: 8)
+        if !rendered {
+            snap(app, "verification-code-not-rendered")
+            let hierarchy = XCTAttachment(string: app.debugDescription)
+            hierarchy.name = "verification-detail"
+            hierarchy.lifetime = .keepAlways
+            add(hierarchy)
+        }
+        XCTAssertTrue(rendered, "detail must render the live verification code")
 
         let copyTOTP = app.buttons["detail.totpCopy"]
         scrollTo(copyTOTP, in: app)
         XCTAssertTrue(copyTOTP.exists)
         activate(copyTOTP)
-        XCTAssertTrue(statusTextContains(app, "Verification code copied"))
+        let confirmed = statusTextContains(app, "Verification code copied")
+        if !confirmed {
+            snap(app, "verification-copy-status")
+            let hierarchy = XCTAttachment(string: app.debugDescription)
+            hierarchy.name = "verification-copy-hierarchy"
+            hierarchy.lifetime = .keepAlways
+            add(hierarchy)
+        }
+        XCTAssertTrue(confirmed, "a tap on the live code button must confirm the copy")
     }
 
     /// Permission matrix in the editor: enabling read-only locks editing and
     /// deletion from the detail page.
     func testReadOnlyPermissionLocksEditing() throws {
-        try skipUnlessIOS()
         let app = launchApp()
         defer { app.terminate() }
 
-        let captureButton = app.buttons["dashboard.capture"]
-        XCTAssertTrue(captureButton.waitForExistence(timeout: 5))
-        activate(captureButton)
+        openFromBrowserToolbar("dashboard.capture", in: app)
 
         let pasteEditor = app.textViews["capture.paste"]
         XCTAssertTrue(pasteEditor.waitForExistence(timeout: 5))
@@ -503,16 +540,39 @@ final class SecretBoxUITests: XCTestCase {
         XCTAssertFalse(lockedDelete.isEnabled, "delete must be disabled on a read-only record")
     }
 
+    #endif
+
+    func testLocalBackupRequiresASeparateRecoveryKeyBeforeExport() {
+        let app = launchApp(extraEnvironment: [
+            "SECRETBOX_UI_TEST_AUTO_SAVE_PASTED_TEXT": "1",
+            "SECRETBOX_UI_TEST_PASTED_TEXT": "service=Fixture password=DemoOnly!8",
+            "SECRETBOX_UI_TEST_SETTINGS_SHEET": "1",
+        ])
+        defer { app.terminate() }
+        let backups = app.descendants(matching: .any)["settings.backups"].firstMatch
+        XCTAssertTrue(backups.waitForExistence(timeout: 8))
+        activate(backups)
+        let create = app.buttons["backup.create"].firstMatch
+        XCTAssertTrue(create.waitForExistence(timeout: 8))
+        XCTAssertTrue(create.isEnabled)
+        activate(create)
+        XCTAssertTrue(app.buttons["backup.save"].waitForExistence(timeout: 8))
+        XCTAssertTrue(app.buttons["Show recovery key"].exists)
+        activate(app.buttons["Cancel"].firstMatch)
+        XCTAssertTrue(create.waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["backup.save"].exists)
+    }
+
     /// Settings sheet opens from the compact toolbar and closes cleanly.
     func testSettingsSheetOpensAndCloses() throws {
         let app = launchApp()
         defer { app.terminate() }
 
-        let settingsButton = app.buttons["toolbar.settings"].firstMatch
-        XCTAssertTrue(settingsButton.waitForExistence(timeout: 5))
-        activate(settingsButton)
+        openFromBrowserToolbar("toolbar.settings", in: app)
 
-        XCTAssertTrue(app.staticTexts["Server and AI Provider"].waitForExistence(timeout: 5))
+        let opened = app.textFields["settings.serverURL"].waitForExistence(timeout: 8)
+        if !opened { snap(app, "settings-sheet") }
+        XCTAssertTrue(opened)
         XCTAssertTrue(app.buttons["Close"].waitForExistence(timeout: 5))
         activate(app.buttons["Close"])
 

@@ -5,9 +5,8 @@ their shell environment. Both settings are read at import time by
 `app.config`, so they are pinned here, before any test module imports the app:
 
 - the development keys are accepted by definition (the suite runs on them);
-- the database is a throwaway file unless the caller points elsewhere with
-  `DATABASE_URL` / `SECRETBOX_TEST_DATABASE_URL`. Several tests `DELETE` whole
-  tables, so the default matters.
+- use only an explicit test URL or a throwaway file. Ignore DATABASE_URL from
+  developer shells because several tests delete whole tables.
 """
 from __future__ import annotations
 
@@ -17,11 +16,16 @@ import shutil
 import tempfile
 from pathlib import Path
 
+for _name in ("ENCRYPTION_KEY", "FINGERPRINT_KEY", "SECRETBOX_API_TOKEN", "SECRETBOX_AUDIT_TOKEN"):
+    os.environ.pop(_name, None)
+    os.environ.pop(_name + "_FILE", None)
+os.environ.pop("SECRETBOX_CORS_ORIGINS", None)
+os.environ["SECRETBOX_RATE_LIMIT"] = "1"
 os.environ["SECRETBOX_DEV"] = "1"
 
 if os.environ.get("SECRETBOX_TEST_DATABASE_URL"):
     os.environ["DATABASE_URL"] = os.environ["SECRETBOX_TEST_DATABASE_URL"]
-elif not os.environ.get("DATABASE_URL"):
+else:
     _database_dir = Path(tempfile.mkdtemp(prefix="secretbox-tests-"))
     os.environ["DATABASE_URL"] = f"sqlite:///{_database_dir / 'tests.db'}"
     atexit.register(shutil.rmtree, _database_dir, ignore_errors=True)

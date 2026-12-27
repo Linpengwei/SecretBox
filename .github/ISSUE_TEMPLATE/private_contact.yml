@@ -1,0 +1,16 @@
+name: Request private contact · 请求私下联系
+description: Ask a maintainer for a private reporting channel without publishing details. 仅请求私下沟通途径。
+title: "Request a private reporting channel"
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Leave the title unchanged. Do not share any details here.
+        保持默认标题，请勿在这里提供任何细节。
+  - type: checkboxes
+    id: request
+    attributes:
+      label: Contact request · 联系请求
+      options:
+        - label: Please provide a private reporting channel. 请提供私密报告渠道。
+          required: true

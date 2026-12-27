@@ -1,0 +1,16 @@
+name: Commercial licensing · 商业许可
+description: Request a contact channel for a licensing inquiry. 请求商业许可联系渠道。
+title: "Commercial license inquiry"
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This request is public. Leave out contact details, customer names and business terms.
+        此请求公开可见，请勿填写联系方式、客户名称或商务条款。
+  - type: checkboxes
+    id: inquiry
+    attributes:
+      label: Contact request · 联系请求
+      options:
+        - label: Please provide a channel for licensing questions. 请提供商业许可咨询渠道。
+          required: true

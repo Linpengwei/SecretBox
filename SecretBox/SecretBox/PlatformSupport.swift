@@ -1,4 +1,3 @@
-import CryptoKit
 import Foundation
 import LocalAuthentication
 
@@ -21,92 +20,101 @@ enum PlatformKeyboard {
     }
 }
 
-/// Cross-platform clipboard access: AppKit on macOS, UIKit elsewhere.
-///
-/// Secrets do not stay on the clipboard. A password that is copied and
-/// forgotten would otherwise sit there until something else overwrites it —
-/// readable by every app, recorded by clipboard managers, and (through
-/// Universal Clipboard) handed to the user's other devices. So everything
-/// written through `copySecret` is marked concealed and transient, and is
-/// cleared after `secretClearDelay` — but only while it is still exactly what
-/// was put there, so a later copy by the user is never clobbered.
+/// A change count identifies our own write without reading clipboard text
+/// again. A later copy, even of the same text, belongs to the user.
+@MainActor
 enum PlatformClipboard {
-    /// How long a copied password or verification code may stay.
     nonisolated static let secretClearDelay: Duration = .seconds(30)
+    private static var ownedChange: Int?
+    private static var expiry: Task<Void, Never>?
 
     #if canImport(AppKit)
-    // Pasteboard types from the nspasteboard.org convention: clipboard
-    // managers skip concealed content and never keep transient content.
-    private static let concealedType = NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType")
-    private static let transientType = NSPasteboard.PasteboardType("org.nspasteboard.TransientType")
+    static let pasteboard: NSPasteboard = {
+        #if DEBUG
+        let env = ProcessInfo.processInfo.environment
+        if env["SECRETBOX_UI_TEST"] == "1", let name = env["SECRETBOX_UI_TEST_PASTEBOARD"],
+           name.hasPrefix("Hendrix.SecretBox.uitests.") {
+            return NSPasteboard(name: NSPasteboard.Name(name))
+        }
+        if SecretBoxApp.isTestHost || ProcessInfo.processInfo.processName == "xctest" { return .withUniqueName() }
+        #endif
+        return .general
+    }()
+    static var string: String? { pasteboard.string(forType: .string) }
     #else
-    private static let plainTextType = "public.utf8-plain-text"
+    static let pasteboard: UIPasteboard = {
+        #if DEBUG
+        if SecretBoxApp.isTestHost { return .withUniqueName() }
+        #endif
+        return .general
+    }()
+    static var string: String? { pasteboard.string }
     #endif
 
-    static var string: String? {
-        get {
-            #if canImport(AppKit)
-            return NSPasteboard.general.string(forType: .string)
-            #elseif canImport(UIKit)
-            return UIPasteboard.general.string
-            #else
-            return nil
-            #endif
-        }
-    }
-
-    /// Copies text that is not secret (an AI reference, a title). Nothing to clear.
     static func copy(_ text: String) {
-        write(text, concealed: false)
+        _ = write(text, concealed: false)
     }
 
-    /// Copies a password or verification code: concealed, transient, and
-    /// removed from the clipboard on its own.
-    static func copySecret(_ secret: String, clearAfter: Duration = secretClearDelay) {
-        write(secret, concealed: true)
-
-        // The comparison is done on a digest so this closure never holds the
-        // plaintext for the whole delay.
-        let fingerprint = Self.digest(secret)
-        Task { @MainActor in
+    @discardableResult
+    static func copySecret(_ secret: String, clearAfter: Duration = secretClearDelay) -> Bool {
+        guard write(secret, concealed: true) else { return false }
+        ownedChange = pasteboard.changeCount
+        expiry = Task {
             try? await Task.sleep(for: clearAfter)
-            guard !Task.isCancelled, let current = string, Self.digest(current) == fingerprint else { return }
-            clear()
+            if !Task.isCancelled { clearOwnedSecret() }
         }
+        return true
+    }
+
+    static func clearOwnedSecret() {
+        if let ownedChange, ownedChange == pasteboard.changeCount {
+            clear()
+        } else {
+            cancelExpiry()
+        }
+    }
+
+    private static func cancelExpiry() {
+        expiry?.cancel()
+        expiry = nil
+        ownedChange = nil
     }
 
     static func clear() {
+        cancelExpiry()
         #if canImport(AppKit)
-        NSPasteboard.general.clearContents()
-        #elseif canImport(UIKit)
-        UIPasteboard.general.items = []
+        pasteboard.clearContents()
+        #else
+        pasteboard.items = []
         #endif
     }
 
-    private static func write(_ text: String, concealed: Bool) {
+    private static func write(_ text: String, concealed: Bool) -> Bool {
         #if canImport(AppKit)
-        let pasteboard = NSPasteboard.general
-        pasteboard.clearContents()
+        let item = NSPasteboardItem()
+        guard item.setString(text, forType: .string) else { return false }
         if concealed {
-            pasteboard.declareTypes([.string, concealedType, transientType], owner: nil)
+            guard item.setData(Data(), forType: .init("org.nspasteboard.ConcealedType")),
+                  item.setData(Data(), forType: .init("org.nspasteboard.TransientType")) else { return false }
         }
-        pasteboard.setString(text, forType: .string)
-        #elseif canImport(UIKit)
+        cancelExpiry()
+        pasteboard.clearContents()
+        return pasteboard.writeObjects([item])
+        #else
+        cancelExpiry()
         if concealed {
-            // The system drops the content itself at the expiration date, even
-            // if the app is suspended in the meantime.
-            UIPasteboard.general.setItems(
-                [[plainTextType: text]],
-                options: [.expirationDate: Date().addingTimeInterval(TimeInterval(secretClearDelay.components.seconds))]
+            pasteboard.setItems(
+                [["public.utf8-plain-text": text]],
+                options: [
+                    .localOnly: true,
+                    .expirationDate: Date().addingTimeInterval(TimeInterval(secretClearDelay.components.seconds))
+                ]
             )
         } else {
-            UIPasteboard.general.string = text
+            pasteboard.string = text
         }
+        return true
         #endif
-    }
-
-    private static func digest(_ text: String) -> SHA256.Digest {
-        SHA256.hash(data: Data(text.utf8))
     }
 }
 
@@ -138,6 +146,7 @@ struct BiometricReauthGate: ReauthGate {
     }
 }
 
+#if DEBUG
 /// Test double: scripted outcomes with a tally of the challenges issued.
 final class StubReauthGate: ReauthGate {
     private(set) var challengeCount = 0
@@ -152,3 +161,4 @@ final class StubReauthGate: ReauthGate {
         return nextResult
     }
 }
+#endif

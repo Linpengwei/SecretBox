@@ -1,6 +1,6 @@
 # Lint for the Python side of the repo: the FastAPI server, the MCP server,
 # the dev scripts and the scenario tooling. Run with `ruff check .`
-# (CI does; scripts/test.sh does when ruff is available).
+# CI runs this check through scripts/test.sh.
 target-version = "py310"
 
 [lint]

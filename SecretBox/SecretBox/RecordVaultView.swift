@@ -22,6 +22,7 @@ struct RecordVaultView: View {
     // openings; UI-test runs pin it via launch environment so the suite stays
     // hermetic against UserDefaults left over from earlier launches.
     @AppStorage("SecretBox.menuBar.mode") private var storedModeRaw = MenuBarMode.capture.rawValue
+    @State private var temporaryMode: MenuBarMode?
     @State private var quickQuery = ""
     @State private var selectedResultIndex: Int?
     @State private var hoveredResultIndex: Int?
@@ -63,6 +64,7 @@ struct RecordVaultView: View {
     // MARK: - Compact panel
 
     private var effectiveMode: MenuBarMode {
+        if let temporaryMode { return temporaryMode }
         if let pinned = model.uiTestMenuBarModePin,
            let mode = MenuBarMode(rawValue: pinned) {
             return mode
@@ -118,7 +120,11 @@ struct RecordVaultView: View {
     private func modeToggleButton(_ title: String, systemImage: String, mode: MenuBarMode) -> some View {
         let selected = effectiveMode == mode
         return Button {
-            storedModeRaw = mode.rawValue
+            if model.isUITestRun {
+                temporaryMode = mode
+            } else {
+                storedModeRaw = mode.rawValue
+            }
         } label: {
             HStack(spacing: 4) {
                 Image(systemName: systemImage)
@@ -370,7 +376,7 @@ struct RecordVaultView: View {
     // MARK: - Quick access (检索) mode
 
     private var displayedRecords: [VaultRecord] {
-        quickQuery.trimmingCharacters(in: .whitespaces).isEmpty
+        quickQuery.isEmpty
             ? model.recentQuickAccessRecords
             : model.quickAccessResults(for: quickQuery)
     }
@@ -382,7 +388,7 @@ struct RecordVaultView: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(spacing: 4) {
-                        if quickQuery.trimmingCharacters(in: .whitespaces).isEmpty
+                        if quickQuery.isEmpty
                             && displayedRecords.isEmpty {
                             recentEmptyHint
                         } else if displayedRecords.isEmpty {
@@ -393,7 +399,7 @@ struct RecordVaultView: View {
                                 .frame(maxWidth: .infinity)
                                 .accessibilityIdentifier("menubar.search.empty")
                         } else {
-                            if quickQuery.trimmingCharacters(in: .whitespaces).isEmpty {
+                            if quickQuery.isEmpty {
                                 Text("Recent")
                                     .font(.caption2.weight(.semibold))
                                     .foregroundStyle(.secondary)
@@ -429,6 +435,8 @@ struct RecordVaultView: View {
 
     private var baseSearchField: some View {
         TextField("Search · ↑↓ select · ↩ copy · ⌘↩ open", text: $quickQuery)
+            .autocorrectionDisabled()
+            .privacySensitive()
             .textFieldStyle(.roundedBorder)
             .focused($quickSearchFocused)
             .accessibilityIdentifier("menubar.search.field")
@@ -566,7 +574,7 @@ struct RecordVaultView: View {
             return username
         }
         for key in ["host", "service", "url", "endpoint", "brokers"] {
-            if let value = record.fieldMap[key], !value.isEmpty {
+            if let value = record.visibleValue(for: [key]), !value.isEmpty {
                 return value
             }
         }
@@ -708,7 +716,7 @@ struct RecordVaultView: View {
                     Text(record.title)
                         .font(.headline)
                     Spacer()
-                    if let context = record.signals?.first(where: { $0.name == "host" || $0.name == "label" || $0.name == "service" || $0.name == "url" })?.value {
+                    if let context = record.visibleSignals.first(where: { $0.name == "host" || $0.name == "label" || $0.name == "service" || $0.name == "url" })?.value {
                         Text(context)
                     }
                 }

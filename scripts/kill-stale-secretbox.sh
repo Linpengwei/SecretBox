@@ -1,43 +1,48 @@
 #!/bin/bash
-# Reap SecretBox instances left frozen by an abandoned Xcode debug session.
-#
-# A debug session that is never stopped (⌘.) leaves the app process traced by
-# debugserver (or SIGSTOPped): invisible, but still registered with
-# LaunchServices, so opening SecretBox merely "activates" the frozen process
-# and the app appears unable to start. This script kills exactly those
-# processes — running instances are never touched.
-#
-# Usage: scripts/kill-stale-secretbox.sh [min_age_seconds]
-#   min_age_seconds  only reap instances older than this (default 0 = any age).
-#   For automatic background protection, run this periodically from a
-#   LaunchAgent with a large min age (e.g. 86400) so a breakpoint paused
-#   earlier today is never reaped.
+# A stopped process can be an intentional breakpoint. Never stop every match.
 set -euo pipefail
 
-min_age="${1:-0}"
-reaped=0
+usage() {
+  echo "Usage: ./scripts/kill-stale-secretbox.sh [min_age_seconds | --kill PID]"
+  echo "List stopped SecretBox processes owned by this user. Age means process lifetime."
+  echo "Prefer Stop in Xcode. --kill forcibly ends one stopped instance and loses unsaved work."
+}
 
-while read -r pid stat age; do
-  if [ "$age" -lt "$min_age" ] 2>/dev/null; then
-    echo "skip pid $pid (frozen, but only ${age}s old < ${min_age}s)" >&2
-    continue
-  fi
-  echo "killing frozen SecretBox instance pid $pid (stat=$stat, age=${age}s)"
-  kill -9 "$pid"
-  reaped=$((reaped + 1))
-done < <(ps axo pid=,stat=,etime=,command= | awk -v min_age="$min_age" '
-  /SecretBox\.app\/Contents\/MacOS\/SecretBox( |$)/ && !/awk/ && ($2 ~ /[TX]/) {
-    e = $3; d = 0
-    if (e ~ /-/) { split(e, p, "-"); d = p[1] + 0; e = p[2] }
-    n = split(e, h, ":"); sec = d * 86400
-    if (n == 3) sec += h[1] * 3600 + h[2] * 60 + h[3]
-    else if (n == 2) sec += h[1] * 60 + h[2]
-    else sec += h[1] + 0
-    if (sec >= min_age) print $1, $2, sec
+min_age=0
+selected=
+case "${1:-}" in
+  -h|--help) usage; exit 0 ;;
+  --kill)
+    [[ $# == 2 && "$2" =~ ^[1-9][0-9]*$ ]] || { usage >&2; exit 2; }
+    selected=$2
+    ;;
+  "")
+    [[ $# == 0 ]] || { usage >&2; exit 2; }
+    ;;
+  *)
+    [[ $# == 1 && "$1" =~ ^[0-9]+$ ]] || { usage >&2; exit 2; }
+    min_age=$1
+    ;;
+esac
+
+# Read executable paths only. Matching argv could select an editor or a shell
+# containing the path. On macOS, X alone means traced, not stopped.
+matches=$(ps -ww -axo pid=,uid=,stat=,etime=,comm= | awk -v uid="$EUID" -v min="$min_age" -v pid="$selected" '
+  $2 == uid && $3 ~ /^T/ && /\/SecretBox\.app\/Contents\/MacOS\/SecretBox$/ {
+    if (pid != "" && "p" $1 != "p" pid) next
+    clock = $4
+    days = 0
+    if (clock ~ /-/) { split(clock, parts, "-"); days = parts[1]; clock = parts[2] }
+    n = split(clock, h, ":")
+    age = days * 86400 + (n == 3 ? h[1] * 3600 : 0) + h[n-1] * 60 + h[n]
+    if (age >= min) print $1, age
   }')
 
-if [ "$reaped" -eq 0 ]; then
-  echo "no frozen SecretBox instances found"
+if [[ -n "$selected" ]]; then
+  [[ -n "$matches" ]] || { echo "No matching stopped SecretBox process for this user." >&2; exit 1; }
+  kill -KILL "$selected"
+elif [[ -n "$matches" ]]; then
+  printf 'PID  AGE_SECONDS\n%s\n' "$matches"
 else
-  echo "reaped $reaped instance(s) — you can open SecretBox again"
+  echo "No matching stopped SecretBox processes."
 fi

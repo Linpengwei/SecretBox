@@ -111,14 +111,17 @@ final class SecretBoxAppModelTests: XCTestCase {
         ]
     }
 
-    func testSignInRequiresCredentials() {
-        let model = SecretBoxAppModel(defaults: defaults, recordStore: InMemoryRecordStore())
-        model.setAuthenticated(false)
-
-        model.signIn("", "")
-
+    func testUnlockRequiresDeviceAuthentication() async {
+        let gate = StubReauthGate(nextResult: false)
+        let model = SecretBoxAppModel(defaults: defaults, recordStore: InMemoryRecordStore(), reauthGate: gate)
+        model.lock()
+        await model.unlock()
         XCTAssertFalse(model.isAuthenticated)
-        XCTAssertEqual(model.statusMessage, "Enter username and password")
+        XCTAssertNotNil(model.unlockError)
+        gate.nextResult = true
+        await model.unlock()
+        XCTAssertEqual(gate.challengeCount, 2)
+        XCTAssertTrue(model.isAuthenticated)
     }
 
     func testOfflineSearchUsesSeededRecords() async {
@@ -128,6 +131,14 @@ final class SecretBoxAppModelTests: XCTestCase {
             recordStore: InMemoryRecordStore()
         )
 
+        let initialSelection = model.selectedSearchRecord?.id
+        #if os(iOS)
+        XCTAssertNil(initialSelection, "Start at the browser, without a temporary push")
+        #else
+        XCTAssertEqual(initialSelection, model.searchResults.first?.id)
+        #endif
+        await model.bootstrap()
+        XCTAssertEqual(model.selectedSearchRecord?.id, initialSelection)
         model.searchQuery = "billing"
         await model.searchPasswords()
 
@@ -258,7 +269,10 @@ final class SecretBoxAppModelTests: XCTestCase {
         XCTAssertTrue(reference.contains("username=\"ops-bot@example.com\""))
         XCTAssertTrue(reference.contains("host=\"https://github.com\""))
         XCTAssertTrue(reference.contains("get_credential(record_id=\"\(record.id)\")"))
-        XCTAssertTrue(reference.contains("copy_password(record_id=\"\(record.id)\")"))
+        XCTAssertFalse(reference.contains("copy_password"))
+        var authorized = record
+        authorized.permissions = RecordPermissions(aiAccess: .metadataAndTools)
+        XCTAssertTrue(authorized.aiAgentReference.contains("copy_password(record_id=\"\(record.id)\")"))
         XCTAssertTrue(reference.contains("<secretbox-credential"))
         XCTAssertFalse(reference.contains("GhOpsBot@2026"), "the plaintext secret must never appear in the reference")
         XCTAssertFalse(reference.contains("password_hash"), "secret-classified fields must not leak into the reference")
@@ -298,6 +312,10 @@ final class SecretBoxAppModelTests: XCTestCase {
         await model.saveRecord()
         let record = try XCTUnwrap(model.latestSavedRecord)
 
+        PlatformClipboard.copy("unshared")
+        model.copyAIReference(for: record)
+        XCTAssertEqual(PlatformClipboard.string, "unshared")
+        XCTAssertTrue(model.setAIAccess(id: record.id, level: .metadata))
         model.copyAIReference(for: record)
 
         XCTAssertEqual(PlatformClipboard.string, record.aiAgentReference)
@@ -360,30 +378,35 @@ final class SecretBoxAppModelTests: XCTestCase {
         XCTAssertEqual(model.searchResults.first?.recordType, "redis")
     }
 
-    func testDisablingServerFallsBackToLocalRecords() async {
-        let model = SecretBoxAppModel(
-            environment: ["SECRETBOX_SKIP_NETWORK": "1"],
-            defaults: defaults,
-            recordStore: InMemoryRecordStore()
-        )
-        model.recordTitle = "Kafka Ops"
-        model.recordPassword = "kafka-secret"
-        model.recordNote = "Kafka production auth"
-        model.recordUsername = "kafka_admin"
-        model.selectType("kafka")
-        model.updateField("brokers", value: "broker-a:9092,broker-b:9092")
-
-        await model.saveRecord()
-        XCTAssertEqual(model.localRecords.count, 1)
-
-        model.searchResults = []
-        model.selectedSearchRecord = nil
-        model.serverEnabled = true
-        model.serverEnabled = false
+    func testDisablingServerFallsBackToLocalRecords() async throws {
+        let store = InMemoryRecordStore()
+        let local = SecretBoxAppModel(defaults: defaults, recordStore: store)
+        local.recordTitle = "Kafka Ops"
+        local.recordPassword = "kafka-secret"
+        local.recordNote = "Kafka production auth"
+        local.recordUsername = "kafka_admin"
+        local.selectType("kafka")
+        local.updateField("brokers", value: "broker-a:9092,broker-b:9092")
+        await local.saveRecord()
+        XCTAssertEqual(local.localRecords.count, 1)
+        let connection = try ServerConnection(url: "https://vault.example", token: String(repeating: "x", count: 44))
+        let credentials = InMemoryRecordStore(data: try JSONEncoder().encode(connection))
+        defaults.set(true, forKey: serverEnabledKey)
+        let model = SecretBoxAppModel(defaults: defaults, recordStore: store, connectionStore: credentials)
+        XCTAssertTrue(model.serverEnabled)
+        XCTAssertTrue(model.filteredResults.isEmpty)
+        XCTAssertTrue(model.quickAccessResults(for: "kafka").isEmpty)
+        model.disconnectServer()
+        XCTAssertNil(credentials.loadData())
 
         XCTAssertEqual(model.statusMessage, "Local-only mode")
         XCTAssertEqual(model.searchResults.count, 1)
+        XCTAssertEqual(model.filteredResults.first?.title, "Kafka Ops")
+        #if os(macOS)
         XCTAssertEqual(model.selectedSearchRecord?.title, "Kafka Ops")
+        #else
+        XCTAssertNil(model.selectedSearchRecord, "Show the local list without pushing a detail on iPhone")
+        #endif
         XCTAssertEqual(model.latestSavedRecord?.title, "Kafka Ops")
     }
 
@@ -715,9 +738,22 @@ final class SecretBoxAppModelTests: XCTestCase {
         XCTAssertTrue(preview.tags.contains("url:github.com"))
         XCTAssertTrue(preview.tags.contains("label:GitHub"))
         XCTAssertTrue(preview.tags.contains("env:prod"))
-        XCTAssertTrue(preview.tags.contains("secret:\u{2022}\u{2022}\u{2022}\u{2022}2026"))
+        XCTAssertTrue(preview.tags.contains("secret:••••"))
         XCTAssertTrue(preview.hasSecret)
         XCTAssertTrue(preview.highlights.contains("Service: GitHub"))
+    }
+
+    func testCapturePreviewAndSignalsDoNotExposeSecretSuffixes() {
+        for value in ["9381", "MockValue!9381"] {
+            let result = CaptureParser.parse("service=Demo password=\(value)")
+            XCTAssertEqual(result.primarySecret, value)
+            XCTAssertFalse(result.signals.contains { $0.value.contains("9381") })
+            let tags = CaptureParser.previewTags(
+                signals: result.signals, fields: result.fields, secret: result.primarySecret, templateType: result.templateType
+            )
+            XCTAssertTrue(tags.contains("secret:••••"))
+            XCTAssertFalse(tags.joined().contains("9381"))
+        }
     }
 
     func testPastedSecretPreviewExposesEditableFields() throws {
@@ -765,7 +801,7 @@ final class SecretBoxAppModelTests: XCTestCase {
         XCTAssertTrue(preview.tags.contains("db:billing"))
         XCTAssertTrue(preview.tags.contains("env:prod"))
         XCTAssertTrue(preview.tags.contains("engine:postgres"))
-        XCTAssertTrue(preview.tags.contains("secret:\u{2022}\u{2022}\u{2022}\u{2022}2026"))
+        XCTAssertTrue(preview.tags.contains("secret:••••"))
     }
 
     func testCustomPastedPreviewCarriesQueueAndEnvironmentContext() throws {
@@ -778,7 +814,7 @@ final class SecretBoxAppModelTests: XCTestCase {
         XCTAssertTrue(preview.tags.contains("label:payments"))
         XCTAssertTrue(preview.tags.contains("topic:settlement"))
         XCTAssertTrue(preview.tags.contains("env:prod") || preview.tags.contains("vhost:prod-vhost"))
-        XCTAssertTrue(preview.tags.contains("secret:\u{2022}\u{2022}\u{2022}\u{2022}2026"))
+        XCTAssertTrue(preview.tags.contains("secret:••••"))
     }
 
     func testPastedPreviewOverridesAreAppliedOnSave() async throws {
@@ -1462,7 +1498,7 @@ final class SecretBoxAppModelTests: XCTestCase {
 
     func testCopiedSecretsAreConcealedAndClearThemselves() async throws {
         #if canImport(AppKit)
-        let pasteboard = NSPasteboard.general
+        let pasteboard = PlatformClipboard.pasteboard
         let concealed = NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType")
         let transient = NSPasteboard.PasteboardType("org.nspasteboard.TransientType")
 

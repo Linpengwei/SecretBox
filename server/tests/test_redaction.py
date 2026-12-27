@@ -107,12 +107,15 @@ def _stored_row(record_id: str) -> VaultRecord:
         return row
 
 
+_PROVIDER_OPT_IN = {"allow_ai": True, "permissions": {"ai_access": "metadata"}}
+
+
 @pytest.mark.parametrize("name,pasted_text,expected_secret,needles", LEAK_CASES, ids=[case[0] for case in LEAK_CASES])
 def test_secondary_secrets_never_reach_storage_or_ai_context(monkeypatch, name, pasted_text, expected_secret, needles):
     _wipe_records()
     prompts = _route_ai_through_stub(monkeypatch)
 
-    response = client.post("/api/records", json={"pasted_text": pasted_text})
+    response = client.post("/api/records", json={**_PROVIDER_OPT_IN, "pasted_text": pasted_text})
     assert response.status_code == 200, name
     created = response.json()
     assert created["primary_secret"] == expected_secret, f"{name}: the parser must still lock the primary secret in"
@@ -121,7 +124,7 @@ def test_secondary_secrets_never_reach_storage_or_ai_context(monkeypatch, name, 
     stored = json.dumps([row.fields_json, row.description, row.title, row.tags, row.username])
     response_body = json.dumps(created["fields"]) + created["notes"] + created["name"]
 
-    search = client.post("/api/search", json={"query": "prod internal ops pm_growth order_db", "limit": 5})
+    search = client.post("/api/search", json={"allow_ai": True, "query": "prod internal ops pm_growth order_db", "limit": 5})
     assert search.status_code == 200
     assert prompts, "both the enrichment and the rerank call must have gone through the stub"
 
@@ -139,6 +142,7 @@ def test_ai_context_is_a_metadata_whitelist_projection(monkeypatch):
     response = client.post(
         "/api/records",
         json={
+            **_PROVIDER_OPT_IN,
             "item_type": "secret",
             "template_type": "custom",
             "name": "Internal tool",
@@ -161,7 +165,7 @@ def test_ai_context_is_a_metadata_whitelist_projection(monkeypatch):
     assert by_key["client_secret"]["hidden"] is True
     assert by_key["host"]["hidden"] is False
 
-    assert client.post("/api/search", json={"query": "internal"}).status_code == 200
+    assert client.post("/api/search", json={"allow_ai": True, "query": "internal"}).status_code == 200
     joined = "\n".join(prompts)
     assert "tool.internal" in joined, "whitelisted metadata is what the model is for"
     assert "hand-written note" in joined
@@ -175,15 +179,16 @@ def test_raw_paste_text_and_source_excerpt_never_enter_a_prompt(monkeypatch):
 
     response = client.post(
         "/api/records",
-        json={"pasted_text": "service=GitHub username=ops-bot password=GhOpsBot@2026 zzcontext=only-in-the-excerpt"},
+        json={**_PROVIDER_OPT_IN, "pasted_text": "service=GitHub username=ops-bot password=GhOpsBot@2026 zzcontext=only-in-the-excerpt"},
     )
     assert response.status_code == 200
     keys = {field["key"] for field in response.json()["fields"]}
     assert "source_excerpt" in keys, "the excerpt is still kept, for semantic recall"
 
-    client.post("/api/search", json={"query": "github"})
+    client.post("/api/search", json={"allow_ai": True, "query": "github"})
     joined = "\n".join(prompts)
     assert '"pasted_text"' not in joined and '"source_excerpt"' not in joined
+    assert '"secret_shape"' not in joined
     assert '"fields"' in joined
 
 
@@ -205,7 +210,7 @@ def test_model_output_cannot_introduce_secret_class_fields(monkeypatch):
         ),
     )
 
-    response = client.post("/api/records", json={"item_type": "secret", "name": "Tool", "primary_secret": "Primary#Secret1", "fields": []})
+    response = client.post("/api/records", json={**_PROVIDER_OPT_IN, "item_type": "secret", "name": "Tool", "primary_secret": "Primary#Secret1", "fields": []})
     assert response.status_code == 200
     fields = {field["key"]: field["value"] for field in response.json()["fields"]}
 
@@ -220,15 +225,15 @@ def test_a_pasted_password_that_misses_the_fingerprint_never_reaches_the_model(m
     # A single long token mixing character classes: what a pasted password
     # looks like, and (here) also the record's title so recall finds it.
     credential_shaped = "Billing2026!Db"
-    assert client.post("/api/records", json={"item_type": "secret", "name": credential_shaped, "primary_secret": "Real#Secret1", "fields": []}).status_code == 200
-    assert client.post("/api/search", json={"query": credential_shaped}).json()["results"], "the query does match a record"
+    assert client.post("/api/records", json={**_PROVIDER_OPT_IN, "item_type": "secret", "name": credential_shaped, "primary_secret": "Real#Secret1", "fields": []}).status_code == 200
+    assert client.post("/api/search", json={"allow_ai": True, "query": credential_shaped}).json()["results"], "the query does match a record"
     prompts_before = len(prompts)
     assert AIService._looks_like_secret(credential_shaped)
 
-    client.post("/api/search", json={"query": credential_shaped})
+    client.post("/api/search", json={"allow_ai": True, "query": credential_shaped})
     assert len(prompts) == prompts_before, "a credential-shaped query is ranked locally, never sent to the model"
 
-    client.post("/api/search", json={"query": "billing"})
+    client.post("/api/search", json={"allow_ai": True, "query": "billing"})
     assert len(prompts) > prompts_before, "an ordinary query still gets the model ranking"
 
 
@@ -294,7 +299,9 @@ def test_startup_rescrub_rewrites_legacy_fields_once_and_leaves_notes_alone():
     assert fields["url"]["value"] == "redis://redis.internal:6379/0", "URL fields lose their userinfo"
     assert fields["source_excerpt"]["value"] == "SK: [REDACTED] 支付密码: [REDACTED]"
     assert fields["client_secret"]["hidden"] is True, "secret-class keys get flagged for clients to conceal"
-    assert fields["client_secret"]["value"] == "LegacySecondary#5", "user-supplied values are flagged, never dropped"
+    assert "value" not in fields["client_secret"]
+    assert "LegacySecondary#5" not in row.fields_json + row.hidden_fields_encrypted
+    assert {field.key: field.value for field in row.read_fields()[1]}["client_secret"] == "LegacySecondary#5"
     assert row.description == "hand-written note, must survive untouched"
 
     assert rescrub_stored_fields() == 0, "idempotent: the next startup finds nothing to change"

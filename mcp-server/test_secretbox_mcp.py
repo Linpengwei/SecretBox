@@ -184,18 +184,13 @@ def test_search_uri_credentials_are_scrubbed(monkeypatch):
     assert "redis://default:[REDACTED]@redis-prod.internal:6379/0" in text
 
 
-def test_get_credential_returns_shape_not_secret(monkeypatch):
+def test_get_credential_excludes_secret_and_derived_characteristics(monkeypatch):
     with_vault(monkeypatch, VAULT_RECORDS)
     response = call("tools/call", {"name": "get_credential",
                                    "arguments": {"record_id": "rec-redis-1"}})
     payload = json.loads(tool_text(response))
-    assert payload["password_shape"] == {
-        "length": len(SECRET),
-        "has_upper": True,
-        "has_lower": True,
-        "has_digit": True,
-        "has_symbol": True,
-    }
+    assert "password_shape" not in payload
+    assert payload["ai_access"] == "metadata_and_tools"
     assert SECRET not in tool_text(response)
 
 
@@ -210,11 +205,11 @@ def test_copy_password_writes_clipboard_but_never_responds_with_secret(monkeypat
     captured = {}
     monkeypatch.setattr(server, "load_records", lambda: VAULT_RECORDS)
 
-    def fake_pbcopy(command, input=None, text=True, capture_output=False, shell=False):
-        captured["input"] = input
-        return type("Proc", (), {"returncode": 0})()
+    def capture(value):
+        captured["input"] = value
+        return True
 
-    monkeypatch.setattr(server.subprocess, "run", fake_pbcopy)
+    monkeypatch.setattr(server, "copy_concealed", capture)
     response = call("tools/call", {"name": "copy_password",
                                    "arguments": {"record_id": "rec-redis-1"}})
     payload = json.loads(tool_text(response))
@@ -415,11 +410,11 @@ def test_copy_totp_writes_code_to_clipboard_and_never_leaks_seed(monkeypatch):
     captured = {}
     monkeypatch.setattr(server, "load_records", lambda: LEVEL_RECORDS)
 
-    def fake_pbcopy(command, input=None, text=True, capture_output=False, shell=False):
-        captured["input"] = input
-        return type("Proc", (), {"returncode": 0})()
+    def capture(value):
+        captured["input"] = value
+        return True
 
-    monkeypatch.setattr(server.subprocess, "run", fake_pbcopy)
+    monkeypatch.setattr(server, "copy_concealed", capture)
     response = call("tools/call", {"name": "copy_totp",
                                    "arguments": {"record_id": "tools-totp"}})
     payload = json.loads(tool_text(response))

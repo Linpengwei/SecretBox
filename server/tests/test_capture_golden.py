@@ -1,24 +1,11 @@
-"""The capture golden corpus, run against the server's parser and scrub.
+"""The Apple app sends structured records. Other clients may use raw paste.
 
-`testsets/capture_golden.json` is the one corpus every capture parser is
-measured against. The server's parser is frozen: it is no longer on the app's
-write path (the app uploads structured records), and new capture rules go into
-the app's capture engine. Its extraction numbers are held at their recorded
-floors so a change cannot make them worse unnoticed.
-
-The scrub is not frozen. Two properties are asserted over every case and must
-hold absolutely:
-
-- no known secret, in any encoded form, survives into a stored field, the
-  stored excerpt, the derived notes or the name;
-- scrubbing is idempotent — startup maintenance and the AI boundary both scrub
-  text that was already scrubbed once.
-
-The corpus also contains negative pastes (`secrets == []`). The server's
-extraction floors are measured over positive cases only: its parser is frozen,
-while the app's capture engine owns the new negative-case requirement.
+Exercise the compatibility parser with the same positive and negative fixtures
+as Swift. No known secret may survive in a visible field, excerpt, notes or
+name. Re-scrubbing at startup or the AI boundary must be idempotent.
 """
 import json
+import runpy
 from pathlib import Path
 from urllib.parse import quote, unquote
 
@@ -47,8 +34,14 @@ def parse_and_scrub(text: str) -> tuple[list, str, str, str, str | None]:
     return fields, excerpt, notes, name, parsed.primary_secret
 
 
+def test_corpus_matches_its_sources():
+    builder = runpy.run_path(str(CORPUS_PATH.with_name("build_capture_golden.py")))
+    if builder["build"]() != CORPUS:
+        pytest.fail("Regenerate with python3 testsets/build_capture_golden.py and review the changes.")
+
+
 def test_every_corpus_case_has_what_the_tests_need():
-    assert len(CASES) >= 338, "the corpus shrank; build_capture_golden.py should merge persona, fifty, authored and edge cases"
+    assert len(CASES) >= 341, "the corpus shrank; build_capture_golden.py should merge persona, fifty, authored and edge cases"
     assert NEGATIVE_CASES, "the adversarial negative cases must stay in the corpus"
     for case in POSITIVE_CASES:
         assert case["secrets"][0], case["id"]
@@ -79,6 +72,26 @@ def test_server_parser_extraction_holds_its_floors():
     assert primary >= FLOORS["primary"], f"correct secret dropped to {primary}/{total}; wrong: {' '.join(wrong)}"
     assert found >= FLOORS["found"], f"secret found dropped to {found}/{total}; none found: {' '.join(missed)}"
     assert template >= FLOORS["template"], f"template dropped to {template}/{total}"
+
+
+def test_negative_pastes_never_create_a_secret():
+    assert len(NEGATIVE_CASES) >= FLOORS["negatives"]
+    false_positives = [
+        case["id"] for case in NEGATIVE_CASES if ai_service.parse_pasted_secret(case["text"]).primary_secret
+    ]
+    assert not false_positives, false_positives
+
+
+def test_raw_paste_preserves_literals_and_classifies_only_from_context():
+    literal = "Redis%40Mock!?42"
+    parsed = ai_service.parse_pasted_secret(f"url=https://example.test\npassword={literal}")
+    assert parsed.primary_secret == literal
+    assert parsed.template_type != "redis"
+    uri = ai_service.parse_pasted_secret("mongodb+srv://test:demo%21@db.example.test/sample")
+    assert uri.primary_secret == "demo!"
+    assert uri.template_type == "database"
+    assert any(f.key == "host" and f.value == "db.example.test" for f in uri.fields)
+    assert ai_service.parse_pasted_secret("DATABASE_URL=postgres://[bad\npass=fixture").primary_secret == "fixture"
 
 
 def test_no_known_secret_survives_the_scrub():
@@ -112,6 +125,7 @@ def test_the_scrub_is_idempotent():
     "text,expected",
     [
         ("s3://bucket?aws_access_key_id=AKIA&aws_secret_access_key=Images2024&region=us-east-1", "s3://bucket?aws_access_key_id=AKIA&aws_secret_access_key=[REDACTED]&region=us-east-1"),
+        ("https://example.test/?%74oken=demo&lang=en", "https://example.test/?%74oken=[REDACTED]&lang=en"),
         ("jdbc:postgresql://db:5432/app?user=app&password=Pw%231&ssl=true", "jdbc:postgresql://db:5432/app?user=app&password=[REDACTED]&ssl=true"),
         ("docker login registry.example.com -u buildship -p shipPass2026alpha", "docker login registry.example.com -u buildship -p [REDACTED]"),
         ("docker login ghcr.internal -u ops-bot --password=ghcrTok2026xZ7q", "docker login ghcr.internal -u ops-bot --password=[REDACTED]"),

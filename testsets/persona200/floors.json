@@ -1,8 +1,9 @@
 {
   "note": "Headline metrics of testsets/persona200 that server/scripts/run_persona_suite.py must not fall below. Raise a floor when a change improves a metric; never lower one to make a regression pass.",
-  "paste_parse": 186,
-  "secret_roundtrip": 194,
-  "template_type": 183,
-  "exact_search": 194,
-  "semantic_search": 166
+  "create": 200,
+  "paste_parse": 200,
+  "secret_roundtrip": 200,
+  "template_type": 188,
+  "exact_search": 200,
+  "semantic_search": 179
 }

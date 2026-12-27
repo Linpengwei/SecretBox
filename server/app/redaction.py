@@ -184,11 +184,25 @@ def redact_uri_params(text: str) -> str:
     inside it would ever be inspected."""
     return _URI_RE.sub(
         lambda uri: _URI_PARAM_RE.sub(
-            lambda param: f"{param.group(1)}{param.group(2)}={REDACTED}" if is_secret_key(param.group(2)) else param.group(0),
+            lambda param: f"{param.group(1)}{param.group(2)}={REDACTED}" if is_secret_key(unquote(param.group(2))) else param.group(0),
             uri.group(0),
         ),
         text,
     )
+
+
+def pasted_cli_secret(text: str) -> str | None:
+    """Read an explicit password flag from a pasted login command.
+
+    Share the scrubber's token boundaries and exclude numeric -p ports.
+    Do not expand variables or evaluate any part of the pasted command.
+    """
+    for pattern, group in ((_CLI_LONG_SECRET_FLAG_RE, 3), (_CLI_SHORT_PASSWORD_RE, 3),
+                           (_CLI_GLUED_PASSWORD_RE, 3), (_CLI_USER_PASSWORD_RE, 4),
+                           (_AUTHORIZATION_RE, 2)):
+        if match := pattern.search(text):
+            return match.group(group).strip("\"'")
+    return None
 
 
 def redact_cli_secret_flags(text: str) -> str:

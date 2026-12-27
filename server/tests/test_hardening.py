@@ -85,6 +85,7 @@ def test_development_keys_need_an_explicit_opt_in(monkeypatch):
         "http://[2002:a9fe:a9fe::1]/latest",  # the same address, 6to4-tunnelled
         "http://0.0.0.0/",
         "http://224.0.0.1/",
+        "http://1.1.1.1/v1",  # public HTTP would send the provider key in clear
         "http://metadata.google.internal/computeMetadata/v1",
         "file:///etc/passwd",
         "gopher://model.internal/",

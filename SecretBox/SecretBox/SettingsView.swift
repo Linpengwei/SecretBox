@@ -3,138 +3,146 @@ import SwiftUI
 struct SettingsView: View {
     @ObservedObject var model: SecretBoxAppModel
     @Environment(\.dismiss) private var dismiss
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.openURL) private var openURL
 
     var body: some View {
-        ScrollView {
-            settingsContent
-        }
-        .scrollDismissesKeyboard(.immediately)
-        .background(AppTheme.pageBackground(colorScheme))
-    }
-
-    private var serverAICaption: String {
-        if !model.serverEnabled {
-            return "Enable server mode first."
-        }
-        if model.useServerAI {
-            let modelSuffix = model.serverAIModel.map { " · model \($0)" } ?? ""
-            return "AI requests are routed through the SecretBox server\(modelSuffix). No provider key is needed on this device."
-        }
-        if model.serverAIAvailable {
-            let modelSuffix = model.serverAIModel.map { " (\($0))" } ?? ""
-            return "Server AI detected\(modelSuffix) — turn on to use it instead of configuring a provider here."
-        }
-        return "No AI access configured on the server. Configure it on the server dashboard's AI tab to enable this option."
-    }
-
-    private var settingsContent: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            Text("Server and AI Provider")
-                .font(.title2.weight(.semibold))
-
-            GroupBox("Server") {
-                VStack(alignment: .leading, spacing: 12) {
-                    Toggle("Enable server features", isOn: $model.serverEnabled)
-                    TextField("Server URL", text: $model.serverURL)
-                        .textFieldStyle(.roundedBorder)
-                        .disabled(!model.serverEnabled)
-                    Text(model.serverEnabled
-                         ? "Point this to the FastAPI service, for example `http://127.0.0.1:8000`."
-                         : "Server disabled. The app works in local-only MVP mode.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Button("Open server dashboard") {
-                        var base = model.serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
-                        while base.hasSuffix("/") { base.removeLast() }
-                        if let url = URL(string: base + "/dashboard") {
-                            openURL(url)
+        NavigationStack {
+            Form {
+                Section("Active vault") {
+                    Label(model.activeVaultName, systemImage: model.serverEnabled ? "server.rack" : "lock.shield")
+                        .textSelection(.enabled)
+                    if !model.serverEnabled {
+                        NavigationLink {
+                            VaultBackupView(model: model)
+                        } label: {
+                            Label("Local backups", systemImage: "externaldrive.badge.timemachine")
                         }
+                        .accessibilityIdentifier("settings.backups")
                     }
-                    .buttonStyle(.bordered)
-                    .disabled(!model.serverEnabled)
+                    Button("Lock now", systemImage: "lock") { model.lock() }
                 }
-            }
-
-            GroupBox("OpenAI-compatible provider") {
-                VStack(alignment: .leading, spacing: 12) {
-                    Toggle("Use server AI gateway", isOn: $model.useServerAI)
-                        .disabled(!model.serverEnabled || !model.serverAIAvailable)
-                    Text(serverAICaption)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    TextField("Base URL", text: $model.providerBaseURL)
-                        .textFieldStyle(.roundedBorder)
-                        .disabled(!model.serverEnabled || model.useServerAI)
-                    SecureField("API Key", text: $model.providerAPIKey)
-                        .textFieldStyle(.roundedBorder)
-                        .disabled(!model.serverEnabled || model.useServerAI)
-                    TextField("Model", text: $model.providerModel)
-                        .textFieldStyle(.roundedBorder)
-                        .disabled(!model.serverEnabled || model.useServerAI)
-                    Text(model.useServerAI
-                         ? "Provider settings are managed on the server dashboard."
-                         : model.serverEnabled ? (model.providerConfigured ? "Configured on server" : "Not configured on server") : "Provider settings are available only when server mode is enabled")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
-
-            GroupBox("Smart Organization") {
-                VStack(alignment: .leading, spacing: 12) {
-                    Text("New captures use built-in templates first. Once unmatched custom items pass 20, SecretBox reclusters them and reruns classification. The same pass also runs during periodic review.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-
-                    HStack {
-                        Text("Periodic review")
-                        Spacer()
+                ServerConnectionSettings(model: model)
+                if model.serverEnabled {
+                    ProviderSettings(model: model)
+                } else {
+                    Section("Local organization") {
                         Stepper(value: $model.organizationIntervalDays, in: 1...30, step: 1) {
-                            Text("Every \(Int(model.organizationIntervalDays)) day(s)")
-                                .foregroundStyle(.secondary)
+                            Text("Review \(model.reviewFrequency)")
                         }
-                        .frame(width: 190, alignment: .trailing)
+                        Text(model.organizationSummaryText)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Button("Organize now") { Task { await model.runSmartOrganizationNow() } }
+                            .disabled(model.isWorking)
+                            .accessibilityIdentifier("settings.organizeNow")
                     }
-
-                    Text(model.organizationSummaryText)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-
-                    Button("AI auto organize now") {
-                        Task { await model.runSmartOrganizationNow() }
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .accessibilityIdentifier("settings.organizeNow")
                 }
             }
-
-            HStack(spacing: 12) {
-                Button("Save settings") {
-                    Task { await model.saveProviderSettings() }
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(!model.serverEnabled)
-
-                Button("Reload") {
-                    Task { await model.loadProviderSettings() }
-                }
-                .buttonStyle(.bordered)
-                .disabled(!model.serverEnabled)
-
-                Spacer()
-
-                Button("Close") {
-                    dismiss()
+            .formStyle(.grouped)
+            .scrollDismissesKeyboard(.immediately)
+            .navigationTitle("Settings")
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Close") { dismiss() }
                 }
             }
         }
-        .padding(24)
         #if os(macOS)
-        .frame(width: 520)
-        #else
-        .frame(maxWidth: 560)
-        .frame(maxWidth: .infinity)
+        .frame(width: 540, height: 620)
+        #endif
+        .onDisappear { model.providerAPIKey = "" }
+    }
+}
+
+private struct ServerConnectionSettings: View {
+    @ObservedObject var model: SecretBoxAppModel
+    @State private var address = ""
+    @State private var token = ""
+
+    var body: some View {
+        Section {
+            if model.serverEnabled {
+                if let dashboard = URL(string: model.serverURL + "/dashboard") {
+                    Link("Open server dashboard", destination: dashboard)
+                }
+                Button("Disconnect and use local vault") { model.disconnectServer() }
+                    .disabled(model.isWorking)
+            }
+            TextField("Server URL", text: $address, prompt: Text("http://127.0.0.1:8000"))
+                #if os(iOS)
+                .keyboardType(.URL)
+                .textInputAutocapitalization(.never)
+                #endif
+                .autocorrectionDisabled()
+                .accessibilityIdentifier("settings.serverURL")
+                .onChange(of: address) { _, _ in token = "" }
+            SecureField("Owner token", text: $token)
+                .accessibilityIdentifier("settings.ownerToken")
+            Button(model.serverEnabled ? "Reconnect" : "Connect to server") {
+                let destination = address
+                let credential = token
+                token = ""
+                Task { await model.connectServer(url: destination, token: credential) }
+            }
+            .disabled(model.isWorking || address.isEmpty || token.isEmpty)
+            .accessibilityIdentifier("settings.connect")
+            if !model.connectionMessage.isEmpty {
+                Text(model.connectionMessage)
+                    .font(.callout)
+                    .accessibilityIdentifier("settings.connectionMessage")
+            }
+        } header: {
+            Text("Optional server")
+        } footer: {
+            Text("Use a server you trust. It receives and can read the records you save there. Your local items stay on this device. Connecting switches vaults and stores the verified token in Keychain. Get it with ./scripts/secretbox token on the server.")
+        }
+        .onAppear { address = model.serverURL }
+        .onDisappear { token = "" }
+    }
+}
+
+private struct ProviderSettings: View {
+    @ObservedObject var model: SecretBoxAppModel
+    @State private var confirmRemoval = false
+
+    var body: some View {
+        Section {
+            Toggle("Allow AI on this server", isOn: $model.useServerAI)
+                .disabled(!model.serverAIAvailable)
+            Text(model.serverAIAvailable
+                 ? "Only permitted record metadata and eligible search queries may reach the provider."
+                 : "No provider available. Metadata can be organized locally without one.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            DisclosureGroup("Server provider settings") {
+                TextField("Base URL", text: $model.providerBaseURL)
+                SecureField("New API key", text: $model.providerAPIKey)
+                TextField("Model", text: $model.providerModel)
+                Button("Save provider") { Task { await model.saveProviderSettings() } }
+                    .disabled(model.isWorking || model.providerAPIKey.isEmpty)
+                Button("Reload") { Task { await model.loadProviderSettings() } }
+                    .disabled(model.isWorking)
+                if model.providerConfigured {
+                    Button("Remove provider", role: .destructive) { confirmRemoval = true }
+                        .disabled(model.isWorking)
+                        .confirmationDialog("Remove this provider for the whole server?",
+                                            isPresented: $confirmRemoval, titleVisibility: .visible) {
+                            Button("Remove provider", role: .destructive) {
+                                Task { await model.removeServerProvider() }
+                            }
+                            Button("Cancel", role: .cancel) {}
+                        } message: {
+                            Text("New AI requests will stop. Revoke the key at the provider separately.")
+                        }
+                }
+            }
+        } header: {
+            Text("AI provider")
+        } footer: {
+            Text("Provider changes apply to the whole server. The AI switch controls requests from this device. Saving new settings turns the switch off.")
+        }
+        .autocorrectionDisabled()
+        #if os(iOS)
+        .textInputAutocapitalization(.never)
         #endif
     }
 }

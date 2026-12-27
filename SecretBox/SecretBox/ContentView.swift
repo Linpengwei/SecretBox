@@ -2,13 +2,13 @@ import SwiftUI
 
 struct ContentView: View {
     @ObservedObject var model: SecretBoxAppModel
-    private let environment = ProcessInfo.processInfo.environment
 
     // Test-only layout hook, compiled out of release builds like every other
     // SECRETBOX_UI_TEST* switch.
     private var showsMenuBarTestPanel: Bool {
         #if DEBUG
-        return environment["SECRETBOX_UI_TEST_MENU_BAR"] == "1"
+        let environment = ProcessInfo.processInfo.environment
+        return SecretBoxApp.isTestHost && environment["SECRETBOX_UI_TEST_MENU_BAR"] == "1"
         #else
         return false
         #endif
@@ -38,9 +38,14 @@ struct ContentView: View {
                             Button {
                                 Task { await model.runSmartOrganizationNow() }
                             } label: {
-                                Label("AI Organize", systemImage: "wand.and.stars")
+                                Label("Organize locally", systemImage: "wand.and.stars")
                             }
+                            .disabled(model.serverEnabled)
                             .accessibilityIdentifier("toolbar.organize")
+                        }
+                        ToolbarItem {
+                            Button("Lock vault", systemImage: "lock") { model.lock() }
+                                .accessibilityIdentifier("toolbar.lock")
                         }
                         ToolbarItem(placement: .primaryAction) {
                             Button {
@@ -53,17 +58,52 @@ struct ContentView: View {
                     }
                     #endif
                     .sheet(isPresented: $model.settingsPresented) {
-                        SettingsView(model: model)
+                        SettingsView(model: model).vaultPrivacy()
                     }
-                    .sheet(isPresented: $model.editorPresented) {
-                        VaultItemEditorView(model: model)
+                    .sheet(isPresented: $model.editorPresented, onDismiss: model.discardDraft) {
+                        VaultItemEditorView(model: model).vaultPrivacy()
                     }
             } else {
                 LoginView(model: model)
             }
         }
+        .vaultPrivacy()
+        #if DEBUG
         .task {
-            await model.bootstrap()
+            if SecretBoxApp.isTestHost { await model.bootstrap() }
         }
+        #endif
     }
 }
+
+extension View {
+    /// Keep record data out of iOS's app switcher snapshot, including sheets.
+    @ViewBuilder
+    func vaultPrivacy() -> some View {
+        #if os(iOS)
+        modifier(VaultPrivacy())
+        #else
+        self
+        #endif
+    }
+}
+
+#if os(iOS)
+private struct VaultPrivacy: ViewModifier {
+    @Environment(\.scenePhase) private var phase
+
+    func body(content: Content) -> some View {
+        content
+            .privacySensitive()
+            .accessibilityHidden(phase != .active)
+            .overlay {
+                if phase != .active {
+                    ZStack {
+                        Color(uiColor: .systemBackground).ignoresSafeArea()
+                        Label("SecretBox", systemImage: "lock.shield.fill").font(.title)
+                    }
+                }
+            }
+    }
+}
+#endif

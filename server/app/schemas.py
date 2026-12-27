@@ -45,7 +45,11 @@ class TOTPPayload(BaseModel):
     @field_validator("secret")
     @classmethod
     def _secret_must_be_base32(cls, value: str) -> str:
-        normalized = value.replace(" ", "").replace("-", "").upper()
+        if not value.isascii():
+            raise ValueError("TOTP secret must be RFC 4648 base32")
+        normalized = "".join(value.split()).replace("-", "").rstrip("=").upper()
+        if len(normalized) < 8:
+            raise ValueError("TOTP secret is too short")
         padded = normalized + "=" * ((8 - len(normalized) % 8) % 8)
         try:
             base64.b32decode(padded)
@@ -77,6 +81,10 @@ class VaultItemCreateRequest(BaseModel):
     # Absent `totp` on update keeps the stored seed; `remove_totp` clears it.
     totp: TOTPPayload | None = None
     remove_totp: bool = False
+    # A missing password retains the previous value on update. This flag
+    # explicitly converts a password + TOTP record into a TOTP-only item.
+    remove_primary_secret: bool = False
+    allow_ai: bool = False
     permissions: RecordPermissionsPayload | None = None
 
 
@@ -127,14 +135,18 @@ def fields_from_json(raw_fields: str | None) -> tuple[str | None, list[VaultFiel
                     order=order,
                 )
             )
-        return None, legacy_fields
+        return parsed.get("record_type"), legacy_fields
 
-    return None, []
+    raise ValueError("Invalid stored fields")
 
 
 class SearchRequest(BaseModel):
     query: str = Field(min_length=1)
     limit: int = Field(default=5, ge=1, le=20)
+    allow_ai: bool = False
+    # Preserve the original owner API for tools doing an explicit lookup.
+    # The Apple browser requests metadata and opens a single item by id.
+    include_secrets: bool = True
 
 
 class SearchResponse(BaseModel):

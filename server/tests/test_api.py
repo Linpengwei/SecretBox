@@ -546,6 +546,8 @@ def _create_record_with_totp(**totp_overrides) -> dict:
             "tags": [],
             "fields": [],
             "totp": totp,
+            "allow_ai": True,
+            "permissions": {"ai_access": "metadata"},
         },
     )
     assert response.status_code == 200
@@ -671,7 +673,8 @@ def test_ai_service_never_receives_totp_seed(monkeypatch):
         session.commit()
 
     _create_record_with_totp()
-    search_response = client.post("/api/search", json={"query": "github", "limit": 5})
+    search_response = client.post("/api/search", json={"query": "github", "limit": 5, "allow_ai": True})
+    assert captured["prompts"], "the provider must be exercised"
     assert search_response.status_code == 200
 
     for prompt in captured["prompts"]:

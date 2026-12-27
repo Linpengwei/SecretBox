@@ -26,8 +26,8 @@ nonisolated struct ParsedCapture: Hashable, Sendable {
 // This is the app's one implementation of capture. It is a pure function of
 // its input — no model state, and no collection iteration order deciding an
 // outcome — and it is not isolated to any actor, so it can run wherever the
-// caller is. The server keeps a frozen copy of the older rules in Python
-// (server/app/ai.py); testsets/capture_golden.json measures both.
+// caller is. The server implements its own parser in Python
+// (server/app/ai.py). The shared capture corpus measures both.
 nonisolated enum CaptureParser {
     static func parse(_ raw: String, overrides: [String: String] = [:], typeOverride: String? = nil) -> ParsedCapture {
         parse(CaptureExtraction.read(raw), overrides: overrides, typeOverride: typeOverride)
@@ -182,7 +182,7 @@ nonisolated enum CaptureParser {
             "username", "access_key",
         ]
         for key in prioritizedKeys {
-            if let value = fields.first(where: { $0.key == key })?.value,
+            if let value = fields.first(where: { $0.key == key && !$0.isSensitive })?.value,
                let rendered = previewTag(key: key, value: value),
                !rendered.isEmpty {
                 tags.append(rendered)
@@ -271,12 +271,9 @@ nonisolated enum CaptureParser {
         }
     }
 
-    /// The last of a secret is shown in the preview so the user can tell the
-    /// right value was picked — never the whole thing.
+    /// A fixed marker also conceals short PINs and passwords.
     static func secretTag(_ secret: String) -> String? {
-        let trimmed = secret.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        return "secret:••••\(trimmed.suffix(min(4, trimmed.count)))"
+        secret.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : "secret:••••"
     }
 
     // MARK: Regular-expression helpers

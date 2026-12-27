@@ -1,0 +1,3 @@
+name: secretbox
+include:
+  - server/docker-compose.yml

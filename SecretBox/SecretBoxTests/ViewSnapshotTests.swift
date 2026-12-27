@@ -14,11 +14,12 @@ final class ViewSnapshotTests: XCTestCase {
 
     func testLoginViewSnapshot() {
         let model = SecretBoxAppModel(defaults: freshDefaults(), recordStore: InMemoryRecordStore())
-        model.setAuthenticated(false)
+        model.lock()
 
         assertViewSnapshot(
             of: LoginView(model: model),
             size: CGSize(width: 460, height: 540),
+            appearance: NSAppearance(named: .aqua),
             named: "login-light"
         )
         assertViewSnapshot(
@@ -133,7 +134,7 @@ final class ViewSnapshotTests: XCTestCase {
             account: "ops-bot@example.com"
         )
         assertViewSnapshot(
-            of: TOTPCodeView(secret: secret, date: snapshotInstant, onCopy: { _ in }),
+            of: TOTPCodeView(secret: secret, date: snapshotInstant, onCopy: {}),
             size: CGSize(width: 420, height: 96),
             named: "totp-code"
         )
@@ -142,7 +143,7 @@ final class ViewSnapshotTests: XCTestCase {
     func testTOTPCodeViewMaskedSnapshot() {
         let secret = TOTPSecret(secret: "JBSWY3DPEHPK3PXP", issuer: "GitHub")
         assertViewSnapshot(
-            of: TOTPCodeView(secret: secret, date: snapshotInstant, masked: true, onCopy: { _ in }),
+            of: TOTPCodeView(secret: secret, date: snapshotInstant, masked: true, onCopy: {}),
             size: CGSize(width: 420, height: 96),
             named: "totp-code-masked"
         )

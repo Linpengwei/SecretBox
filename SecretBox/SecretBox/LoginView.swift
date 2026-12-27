@@ -2,72 +2,63 @@ import SwiftUI
 
 struct LoginView: View {
     @ObservedObject var model: SecretBoxAppModel
-    @State private var username: String = ""
-    @State private var password: String = ""
-    @Environment(\.colorScheme) var scheme
+    @Environment(\.colorScheme) private var scheme
 
     var body: some View {
-        VStack {
-            Spacer()
-            VStack(spacing: 20) {
-                Text("Login")
-                    .font(.title2.weight(.semibold))
-
-                TextField("Username", text: $username)
-                    .textFieldStyle(.roundedBorder)
-                    .accessibilityIdentifier("login.username")
-
-                SecureField("Password", text: $password)
-                    .textFieldStyle(.roundedBorder)
-                    .accessibilityIdentifier("login.password")
-
-                Button(action: {
-                    withAnimation {
-                        model.signIn(username, password)
-                    }
-                }) {
-                    Text("Sign in")
-                        .foregroundColor(.white)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 10)
-                        .background(
-                            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                .fill(AppTheme.brand)
-                        )
-                }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("login.signIn")
-            }
-            .padding(30)
-            .background(
-                RoundedRectangle(cornerRadius: 24, style: .continuous)
-                    .fill(AppTheme.cardBackground(scheme))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 24, style: .continuous)
-                            .stroke(AppTheme.border(scheme))
-                    )
-            )
-            .padding(.horizontal, 20)
-            Spacer()
+        ViewThatFits(in: .vertical) {
+            unlockCard
+            ScrollView { unlockCard }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(AppTheme.surfaceBackground(scheme))
-        .ignoresSafeArea()
+        #if os(macOS)
+        .frame(minWidth: 380, minHeight: 420)
+        #endif
+    }
+
+    private var unlockCard: some View {
+        VStack(spacing: 20) {
+            Image(systemName: "lock.shield.fill")
+                .font(.system(size: 52))
+                .symbolRenderingMode(.hierarchical)
+                .foregroundStyle(Color.accentColor)
+                .accessibilityHidden(true)
+            VStack(spacing: 8) {
+                Text("SecretBox is locked")
+                    .font(.title.bold())
+                    .accessibilityAddTraits(.isHeader)
+                Text("Verify your identity on this device to open your vault.")
+                    .foregroundStyle(.secondary)
+            }
+            if let error = model.unlockError {
+                Label(error, systemImage: "exclamationmark.triangle")
+                    .font(.callout)
+                    .accessibilityIdentifier("lock.error")
+            }
+            Button {
+                Task { await model.unlock() }
+            } label: {
+                Label(model.isUnlocking ? "Verifying…" : "Unlock vault", systemImage: "lock.open")
+                    .font(.headline)
+                    .frame(maxWidth: .infinity)
+            }
+            .controlSize(.large)
+            .buttonStyle(.borderedProminent)
+            .keyboardShortcut(.defaultAction)
+            .disabled(model.isUnlocking)
+            .accessibilityIdentifier("lock.unlock")
+        }
+        .multilineTextAlignment(.center)
+        .padding(28)
+        .frame(maxWidth: 370)
+        .background(AppTheme.cardBackground(scheme), in: .rect(cornerRadius: 24))
+        .overlay { RoundedRectangle(cornerRadius: 24).stroke(AppTheme.border(scheme)) }
+        .padding(16)
     }
 }
 
 #if DEBUG
-struct LoginView_Previews: PreviewProvider {
-    static var previews: some View {
-        LoginView(model: previewModel())
-            .preferredColorScheme(.light)
-        LoginView(model: previewModel())
-            .preferredColorScheme(.dark)
-    }
-
-    private static func previewModel() -> SecretBoxAppModel {
-        let model = SecretBoxAppModel()
-        model.isAuthenticated = false
-        return model
-    }
+#Preview {
+    LoginView(model: SecretBoxAppModel())
 }
 #endif

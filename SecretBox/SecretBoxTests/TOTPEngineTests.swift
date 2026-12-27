@@ -64,6 +64,20 @@ final class TOTPEngineTests: XCTestCase {
         XCTAssertNil(TOTPEngine.base32Decode(""))
     }
 
+    func testRejectAmbiguousSetupAndInvalidStoredParameters() {
+        let prefix = "otpauth://totp/Test?secret=JBSWY3DPEHPK3PXP"
+        for suffix in ["&secret=JBSWY3DP", "&Secret=JBSWY3DP", "&algorithm=invalid", "&period=x",
+                       "&digits=6&digits=7", "&digits=", "#fragment"] {
+            XCTAssertNil(TOTPEngine.parseOTPAuthURI(prefix + suffix))
+        }
+        for seed in ["ßBSWY3DP", "JBSWY3", "JBSW=Y3DP", "JBSWY3DPA"] {
+            XCTAssertNil(TOTPSecret.fromUserInput(seed))
+        }
+        XCTAssertEqual(TOTPSecret.fromUserInput("jbsw-y3dp")?.secret, "JBSWY3DP")
+        XCTAssertNil(TOTPEngine.code(for: TOTPSecret(secret: rfcSeed, digits: 200), at: .now))
+        XCTAssertNil(TOTPEngine.code(for: TOTPSecret(secret: rfcSeed, period: 0), at: .now))
+    }
+
     func testParseFullOTPAuthURI() {
         let uri = "otpauth://totp/GitHub:ops-bot%40example.com?secret=JBSWY3DPEHPK3PXP&issuer=GitHub&digits=8&period=60&algorithm=SHA256"
         let parsed = TOTPEngine.parseOTPAuthURI(uri)

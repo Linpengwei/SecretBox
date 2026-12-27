@@ -1,25 +1,32 @@
 #!/usr/bin/env bash
+# One portable Python suite, with full Apple checks when requested.
 set -euo pipefail
-
-ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-
-echo "[1/4] Run macOS tests"
-"$ROOT_DIR/scripts/test-macos.sh"
-
-echo "[2/4] Lint the Python side"
-if command -v uvx >/dev/null 2>&1; then
-  (cd "$ROOT_DIR" && uvx ruff@0.17.6 check .)
-elif python3 -m ruff --version >/dev/null 2>&1; then
-  (cd "$ROOT_DIR" && python3 -m ruff check .)
-else
-  echo "ruff not found; skipping here (CI runs it). Install it with: pip install ruff"
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+mode=${1:-}
+if [[ -z "$mode" ]]; then
+  if [[ "$(uname -s)" == Darwin ]]; then mode=--all; else mode=--python; fi
 fi
+case "$mode" in
+  --python) ;;
+  --all) [[ "$(uname -s)" == Darwin ]] || { echo "Apple checks need macOS and Xcode." >&2; exit 2; } ;;
+  *) echo "Usage: ./scripts/test.sh [--python|--all]" >&2; exit 2 ;;
+esac
 
-echo "[3/4] Run server and MCP tests"
-cd "$ROOT_DIR/server"
-python3 -m pytest tests
-cd "$ROOT_DIR/mcp-server"
-python3 -m pytest test_secretbox_mcp.py
+if [[ -z "${VIRTUAL_ENV:-}" && -x .venv/bin/python3 ]]; then
+  export PATH="$PWD/.venv/bin:$PATH"
+fi
+echo "Running $mode using $(python3 --version)"
+python3 scripts/check-docs.py
+python3 -m ruff check .
+(cd server && unset SECRETBOX_TEST_DATABASE_URL && python3 -m pytest tests -q)
+(cd mcp-server && python3 -m pytest -q)
+SECRETBOX_KEYCHAIN_ACCOUNT=secretbox-fuzzy-eval python3 mcp-server/fuzzy_eval.py
+out=$(mktemp -d "${TMPDIR:-/tmp}/secretbox-persona.XXXXXXXX")
+trap 'rm -rf -- "$out"' EXIT
+python3 server/scripts/run_persona_suite.py --out-dir "$out"
 
-echo "[4/4] persona-200 regression (parser and search quality floors)"
-python3 "$ROOT_DIR/server/scripts/run_persona_suite.py" --out-dir "$(mktemp -d)"
+if [[ "$mode" == --all ]]; then
+  ./scripts/test-macos.sh
+  ./scripts/test-ios.sh
+  python3 scripts/test-apple-server.py
+fi

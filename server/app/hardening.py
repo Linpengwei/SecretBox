@@ -7,9 +7,8 @@ Everything here is cheap, dependency-free and fail-closed:
 - `assert_safe_upstream_url` — the AI provider base URL is operator input that
   the server later POSTs to with the stored API key. Cloud-metadata and
   link-local targets are refused before anything is stored.
-- `SlidingWindowLimiter` — per-client request limits on the two endpoints that
-  are trivial to abuse anonymously: the AI gateway (spends the operator's
-  upstream budget) and the audit ingest (can flood the audit trail).
+- `SlidingWindowLimiter` — per-client limits on the authenticated AI gateway
+  and audit ingestion routes to bound spending and log volume.
 - `SecurityHeadersMiddleware` / `BodySizeLimitMiddleware` — a CSP pinned to
   the dashboard's own inline script, plus a request-body cap.
 """
@@ -28,8 +27,15 @@ from urllib.parse import urlsplit
 from fastapi import HTTPException, Request
 from starlette.datastructures import MutableHeaders
 from starlette.responses import JSONResponse
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from .config import DEV_ENCRYPTION_KEY, DEV_FINGERPRINT_KEY, settings
+from .config import (
+    DEV_ENCRYPTION_KEY,
+    DEV_FINGERPRINT_KEY,
+    OLD_COMPOSE_ENCRYPTION_KEY,
+    OLD_COMPOSE_FINGERPRINT_KEY,
+    settings,
+)
 
 logger = logging.getLogger("secretbox.hardening")
 
@@ -48,7 +54,10 @@ def assert_production_keys() -> None:
     explicitly opted into the development defaults."""
     if settings.allow_dev_defaults:
         return
-    if settings.encryption_key == DEV_ENCRYPTION_KEY or settings.fingerprint_key == DEV_FINGERPRINT_KEY:
+    if settings.encryption_key == settings.fingerprint_key:
+        raise RuntimeError("Use independent ENCRYPTION_KEY and FINGERPRINT_KEY values.")
+    if (settings.encryption_key in {DEV_ENCRYPTION_KEY, OLD_COMPOSE_ENCRYPTION_KEY}
+            or settings.fingerprint_key in {DEV_FINGERPRINT_KEY, OLD_COMPOSE_FINGERPRINT_KEY}):
         raise RuntimeError(
             "Refusing to start with the built-in development keys. Set ENCRYPTION_KEY and "
             "FINGERPRINT_KEY, or opt into development defaults with SECRETBOX_DEV=1."
@@ -60,16 +69,15 @@ def assert_safe_upstream_url(url: str, *, resolve: bool = True) -> None:
     ever requested. Loopback and private networks stay allowed on purpose:
     self-hosted model servers are a supported upstream.
 
-    `resolve=False` skips DNS and checks literals only — for the request path,
-    where a blocking lookup would stall the event loop and the row was already
-    validated with DNS when it was stored."""
+    `resolve=False` only screens literals. The provider client also checks
+    resolved addresses on a worker thread before sending credentials."""
     parts = urlsplit(url)
     if parts.scheme not in {"http", "https"}:
         raise ValueError("Upstream base URL must use http or https.")
     if not parts.hostname:
         raise ValueError("Upstream base URL must include a host.")
-    if parts.username or parts.password:
-        raise ValueError("Upstream base URL must not embed credentials.")
+    if parts.username is not None or parts.password is not None or parts.query or parts.fragment:
+        raise ValueError("Upstream base URL must not embed credentials, query parameters or fragments.")
     try:
         # Reading `.port` is what validates the port; the value itself is not used.
         _ = parts.port
@@ -108,6 +116,8 @@ def assert_safe_upstream_url(url: str, *, resolve: bool = True) -> None:
         # versions it is also true for IPv6 loopback, a legitimate upstream.
         if ip.is_link_local or ip.is_unspecified or ip.is_multicast or (ip.is_reserved and not ip.is_loopback):
             raise ValueError("Upstream base URL points at a link-local or otherwise unusable address.")
+        if parts.scheme == "http" and not (ip.is_loopback or ip.is_private):
+            raise ValueError("Use HTTPS for public model endpoints.")
 
 
 class SlidingWindowLimiter:
@@ -217,24 +227,51 @@ class SecurityHeadersMiddleware:
 
 
 class BodySizeLimitMiddleware:
-    """Rejects requests that announce a body above `max_bytes` before it is
-    read. The gateway forwards whatever JSON it receives, so an unbounded
-    body is an unbounded upstream bill."""
+    """Reject oversized JSON before routing, even for chunked uploads."""
 
-    def __init__(self, app, max_bytes: int) -> None:
+    def __init__(self, app: ASGIApp, max_bytes: int) -> None:
         self.app = app
         self.max_bytes = max_bytes
 
-    async def __call__(self, scope, receive, send) -> None:
-        if scope["type"] == "http":
-            for name, value in scope.get("headers", []):
-                if name == b"content-length":
-                    try:
-                        too_large = int(value) > self.max_bytes
-                    except ValueError:
-                        too_large = True
-                    if too_large:
-                        response = JSONResponse(status_code=413, content={"detail": "Request body is too large."})
-                        await response(scope, receive, send)
-                        return
-        await self.app(scope, receive, send)
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        reject = JSONResponse(status_code=413, content={"detail": "Request body is too large."})
+        for name, value in scope.get("headers", []):
+            if name == b"content-length":
+                try:
+                    valid = 0 <= int(value) <= self.max_bytes
+                except ValueError:
+                    valid = False
+                if not valid:
+                    await reject(scope, receive, send)
+                    return
+
+        if scope["method"] not in {"POST", "PUT", "PATCH"}:
+            await self.app(scope, receive, send)
+            return
+        # All write routes accept bounded JSON. Buffer once so FastAPI cannot
+        # mistake a limit exception half-way through parsing for invalid JSON.
+        body = bytearray()
+        while True:
+            message = await receive()
+            if message["type"] == "http.disconnect":
+                return
+            chunk = message.get("body", b"")
+            if len(body) + len(chunk) > self.max_bytes:
+                await reject(scope, receive, send)
+                return
+            body.extend(chunk)
+            if not message.get("more_body"):
+                break
+
+        async def replay() -> Message:
+            nonlocal body
+            if body is None:
+                return await receive()
+            data, body = bytes(body), None
+            return {"type": "http.request", "body": data, "more_body": False}
+
+        await self.app(scope, replay, send)

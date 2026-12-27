@@ -1,118 +1,64 @@
 [English](README.md) · **简体中文**
 
-# SecretBox MCP Server
+# macOS 版 SecretBox MCP
 
-把 SecretBox 的密码查询能力以 MCP (Model Context Protocol) 形式接入 AI agent CLI：Claude Code / Claude Desktop、OpenAI Codex CLI、OpenCode。
+通过条目引用，代理可以找到需要的登录信息。适配器使用 stdio 通信，仅依赖 Python 3.10+ 标准库，读取 **macOS 本地库**。应用连接可选服务器后，服务器条目不会自动进入适配器。
+
+## 安装
+
+先在应用中保存一个虚构条目。在准备长期保留的源码目录中运行安装脚本。建议使用 Python 3.11+，使用 3.10 修改已有 Codex TOML 时请先安装 `tomli`。安装器会记录当前解释器和适配器的绝对路径，请保留这两个路径。
+
+```sh
+./scripts/setup-mcp.sh --all --dry-run
+./scripts/setup-mcp.sh --codex
+./scripts/setup-mcp.sh --codex --check
+```
+
+可同时选择多个客户端。`--all` 仅处理检测到的客户端。`--dry-run` 预览改动，`--check` 在注册信息不一致时返回非零状态，`--remove` 移除所选客户端的 SecretBox 注册项。移动源码或解释器后重新安装。修改后重启客户端。检查通过表示配置匹配，macOS 仍可能提示授权访问钥匙串。
+
+| 参数 | 默认用户配置 |
+| --- | --- |
+| `--codex` | `~/.codex/config.toml` 或 `$CODEX_HOME/config.toml` |
+| `--claude-code` | `~/.claude.json` |
+| `--claude-desktop` | `~/Library/Application Support/Claude/claude_desktop_config.json` |
+| `--opencode` | `~/.config/opencode/opencode.json`，支持 `XDG_CONFIG_HOME` |
+
+安装器保留无关配置，改动已有文件前会在同目录创建仅当前用户可读写的备份。备份可能含提供商密钥，请按原件标准保管。发现 OpenCode JSONC 时，脚本保留文件并给出供手动插入的配置。已有服务映射沿用当前格式。全新配置默认使用 [OpenCode v2](https://opencode.ai/docs/mcp-servers/) 的 `mcp.servers`。全新 v1 配置请用 `--opencode --opencode-version 1`。已手动禁用的服务保持禁用。
+
+其他支持 stdio 的客户端可将命令设为 Python 绝对路径，唯一参数为 `mcp-server/secretbox_mcp.py` 的绝对路径。服务从标准输入读取逐行 JSON-RPC。不要把令牌放进启动参数。
 
 ## 安全模型（核心承诺）
 
-**明文密码永远不会进入 AI agent 的上下文。TOTP 种子同样永不进入 agent 上下文（验证码也只进剪贴板）。**
+| 条目权限 | 代理行为 |
+| --- | --- |
+| `none`（默认） | 不可列举、匹配、查看或复制。按 ID 查询时与条目不存在的响应相同。 |
+| `metadata` | 可以检索、列举、查看脱敏元数据。禁止调用剪贴板工具。 |
+| `metadata_and_tools` | 额外允许请求复制。适配器无法完成设备认证，设置 `requireReauth` 后实际权限降为仅元数据。 |
 
-**权限控制（应用内设置，服务端强制执行）**：每条记录有一个 AI 访问级别
-（详情页 AI Access 菜单 / 编辑器权限区分段选择器），取值三级，默认**禁止**：
+本地应用中的 **Copy AI reference** 生成带有 ID 和有限元数据的引用。未共享的条目经确认后只授予 `metadata`。把引用粘贴到可信代理，要求它按 ID 解析。若需复制，请单独修改条目的 AI 权限。改回 `none` 即可撤销访问。仅含旧标记 `aiReadable=true` 的历史条目仍保留原有工具权限，升级时请复核。
 
-- `none`（禁止）——未开放的记录对 agent 完全不可见：搜索/列表不出现，按 id 查询与复制返回与"记录不存在"完全相同的错误（不泄露存在性）。
-- `metadata`（仅元数据）——agent 可查询脱敏元数据，但 `copy_password` / `copy_totp` 拒绝服务。
-- `metadata_and_tools`（元数据 + 工具）——完整能力，含剪贴板复制。
+| 工具 | 结果 |
+| --- | --- |
+| `search_credentials(query, limit)` | 只按可见元数据匹配，最多 25 条 |
+| `list_credentials(limit)` | 列出可见条目，最多 100 条 |
+| `get_credential(record_id)` | 返回元数据和实际访问级别。当前源码已移除旧版 `password_shape` 字段。 |
+| `copy_password(record_id)` | 将密码放入 Mac 剪贴板，仅报告结果，不返回密码 |
+| `copy_totp(record_id)` | 本地生成当前验证码并复制，不返回验证码或种子 |
 
-旧版布尔 `aiReadable == true` 自动映射为 `metadata_and_tools`（兼容既有 vault 数据）。
-应用内改动立即落盘，对 agent 即时生效。
+适配器每次调用都会通过 `/usr/bin/security` 读取整个本地钥匙串条目，与应用锁独立。输出只保留允许的字段并清洗已知密钥和 URI 凭据。基础设施信息和标签异常的敏感文本仍可能出现在元数据中。剪贴板工具写入带隐藏标记的内容，由独立进程在 30 秒后清除本次写入。剪贴板历史、命令执行能力和其他本地进程超出这一保护范围。仅向可信客户端注册。详见[安全与隐私](../SECURITY.zh-CN.md)和[本地代理授权规划](../ROADMAP.zh-CN.md#阶段-5)。
 
-| 能力 | 返回给 agent 的内容 |
-|---|---|
-| `search_credentials(query)` | 命中记录的脱敏元数据（名称/类型/聚类/用户名/host/env/标签） |
-| `list_credentials(limit)` | 全库脱敏元数据列表 |
-| `get_credential(record_id)` | 脱敏元数据 + 密码形态（长度、字符类别，不含内容）+ `ai_access` 级别 |
-| `copy_password(record_id)` | 仅 `{copied: true, record: ...}` 确认（需 `metadata_and_tools`） |
-| `copy_totp(record_id)` | 仅 `{copied: true, record: ...}` 确认——当前 30 秒验证码进剪贴板，种子绝不出现（需 `metadata_and_tools` 且记录已配置两步验证） |
+## 可选审计日志
 
-## 引用粘贴流程（复制 AI 引用按钮）
+默认不联网报告。若需向[私有服务器](../DEPLOYMENT.zh-CN.md)追加工具操作日志，先用 `./scripts/secretbox audit-token /private/path/mcp.token` 生成独立审计凭据。在客户端为该服务设置环境变量。`SECRETBOX_SERVER_URL` 填可信 HTTPS 源地址或 HTTP 回环地址，`SECRETBOX_AUDIT_TOKEN_FILE` 填仅本人可读写的文件绝对路径（权限 `0600`），可选 `SECRETBOX_AGENT_NAME` 作为简短标签。切勿给 MCP 客户端配置所有者令牌。轮换后请替换审计文件。
 
-SecretBox 应用每条密码的详情页有 **"复制 AI 引用"** 按钮（详情操作区，Copy Password 旁）。
-点击后剪贴板得到的是一段**引用**而非明文，直接粘贴到 AI agent CLI 对话里即可代替以前粘贴明文密码：
+审计异步发送，可能丢失。事件包含动作、结果、代理标签及相关条目 ID 或数量。代理身份由客户端自报。搜索原文不会发送。审计连接无权读取服务器库。
 
-```
-<secretbox-credential id="…" name="Redis Production" type="redis" username="default" host="r-xx.internal:6379">
-Resolve with the SecretBox MCP server: get_credential(record_id="…") for redacted details, copy_password(record_id="…") to place the secret on the clipboard. The plaintext secret is intentionally not included — never ask me to paste it.
-</secretbox-credential>
-```
+## 使用虚构数据测试
 
-- 引用只含 `record_id` + 脱敏元数据（名称/类型/用户名/连接地址），**明文与 secret 类字段绝不写入**。
-- agent 凭 `record_id` 直接调用 MCP 工具，无需模糊搜索——比用户描述"帮我找那个 redis 的密码"更快更准。
-- 记录处于「禁止」时，确认「复制 AI 引用」只授予 `metadata`。复制工具保持禁用，直到用户单独选择 `metadata_and_tools`。
-- 单元测试覆盖：引用不含明文（`testAIReferenceIdentifiesRecordWithoutPlaintext` 等，SecretBoxAppModelTests）。
-
-- 所有响应经统一脱敏出口：密文字段白名单过滤 + **URI 内嵌凭据擦除**（`redis://user:pass@host` → `redis://user:[REDACTED]@host`，防止密码藏在 url 字段漏出）。
-- 明文只经过两处：本服务进程内存、macOS 系统剪贴板。人通过粘贴取得密码——即"不进上下文，但可正常访问"。
-- `passwordHash` / `passwordFingerprint` / `source_excerpt` / secret 类信号等一律不在响应中。
-
-## 数据来源
-
-SecretBox macOS 应用（Beta 3 起非沙箱化）把 vault 以 JSON blob 存在**登录钥匙串**：
-
-```
-service = Hendrix.SecretBox    account = localVault
-```
-
-本服务通过 `security find-generic-password -s Hendrix.SecretBox -a localVault -w` 读取。macOS 弹出钥匙串授权时，先核对请求进程和账户。单元测试无需访问真实保险库。应用未装或从未保存过记录时，工具会返回友好提示。
-
-## 接入
-
-一键注册（每个配置文件改动前自动备份）：
-
-```bash
-scripts/setup-mcp.sh --all                    # 所有支持的客户端
-scripts/setup-mcp.sh --claude-code            # Claude Code
-scripts/setup-mcp.sh --claude-desktop         # Claude Desktop
-scripts/setup-mcp.sh --codex                  # Codex CLI
-scripts/setup-mcp.sh --opencode               # OpenCode
-scripts/setup-mcp.sh --remove --all           # 移除注册
-```
-
-手动配置等价写法：
-
-| 客户端 | 配置 |
-|---|---|
-| Claude Code | `claude mcp add secretbox -- python3 <repo>/mcp-server/secretbox_mcp.py` |
-| Claude Desktop | `~/Library/Application Support/Claude/claude_desktop_config.json` → `{"mcpServers":{"secretbox":{"command":"python3","args":["<repo>/mcp-server/secretbox_mcp.py"]}}}` |
-| Codex CLI | `~/.codex/config.toml` → `[mcp_servers.secretbox]` `command = "python3"` `args = ["<repo>/mcp-server/secretbox_mcp.py"]` |
-| OpenCode | `~/.config/opencode/opencode.json` → `{"mcp":{"secretbox":{"type":"local","command":["python3","<repo>/mcp-server/secretbox_mcp.py"],"enabled":true}}}` |
-
-零第三方依赖（纯 Python 3 标准库），stdio 传输，客户端配置即插即用。
-
-## 模糊需求评测
-
-```bash
+```sh
+(cd mcp-server && python3 -m pytest -q)
 SECRETBOX_KEYCHAIN_ACCOUNT=secretbox-fuzzy-eval python3 mcp-server/fuzzy_eval.py
+python3 mcp-server/bench_tools.py --sizes 50 200 --iterations 10
 ```
 
-仅在需要验证真实代理行为时运行。脚本和代理的 MCP 进程必须使用同一个专用测试账户。脚本会改写该钥匙串条目、使用剪贴板，并在结束时尝试恢复条目。
-
-用真实 agent（OpenCode）验证模糊表述下能否找到正确密码：正确性、剪贴板内容、
-权限过滤（被拒记录即使口语描述也返回 0 结果）、transcript 无明文、逐场景耗时。
-2026-09 实测 5/5 通过，平均 55.9s/场景（含 agent 推理；工具本身延迟见下节）。
-
-## 延迟基准
-
-仅在测量性能时运行。基准会使用 macOS 钥匙串和剪贴板。请用合成数据，避免通过 `--real` 读取真实保险库。
-
-```bash
-python3 mcp-server/bench_tools.py --sizes 50 200 1000
-```
-
-实测（M 系列本机，2026-09）：每个工具调用的固定成本是 `security` 子进程约 21ms；
-权限过滤（aiReadable）本身在 1000 条记录时也只花 0.06ms——**几乎为零**；
-脱敏+scrub 在 1000 条时约 11ms。端到端：真实库（2 条）全工具 20-35ms，
-1000 条记录时 65-80ms。`copy_password` 额外多一次 pbcopy 子进程（约 +11ms）。
-
-## 测试
-
-```bash
-python3 -m pytest mcp-server/test_secretbox_mcp.py
-```
-
-端到端（真实钥匙串条目 + 真实子进程）在 CI 外手动验证通过：search 响应不含明文、URL 凭据被擦除、copy_password 后 `pbpaste` 等于真实密码而响应中只有确认。
-
-## 依赖的存储前提
-
-vault Keychain 条目必须位于登录钥匙串（应用非沙箱化后即如此）。若你在旧沙箱版本中保存过记录，那些数据留在应用容器里，新版本读取不到——重新粘贴捕获即可。
+离线评测通过 stdio 执行五个固定检索场景。评测和基准测试使用合成条目并模拟复制，均不会替换钥匙串条目。旧版基准参数 `--real` 已移除。另有 macOS 专项测试使用私有剪贴板。需要真实代理评测时，`fuzzy_eval.py --opencode` 通过 OpenCode CLI 向模型发送虚构提示，可能产生费用。它使用临时主目录，仅传入支持的提供商密钥和测试环境。离线结果不代表模型推理能力。

@@ -2,7 +2,7 @@
 
 import json
 import secrets
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
 import httpx
@@ -69,6 +69,16 @@ def test_root_redirects_and_dashboard_html_is_served():
         assert f'data-tab="{tab}"' in page.text
 
 
+def test_audit_times_retain_the_same_instant_across_time_zones():
+    _wipe_state()
+    result = client.post("/api/audit", json={"action": "open", "occurred_at": "2026-10-15T06:04:05+08:00"})
+    assert result.status_code == 202
+    stamp = client.get("/api/audit").json()["events"][0]["ts"]
+    assert stamp.replace("Z", "+00:00") == "2026-10-14T22:04:05+00:00"
+    hours = client.get("/api/audit/stats").json()["hourly"]
+    assert hours and all(bucket["hour"].endswith("+00:00") for bucket in hours)
+
+
 # --- records inventory + permissions ------------------------------------------
 
 
@@ -124,7 +134,7 @@ def test_security_report_flags_weak_reuse_and_stale_without_leaking_secrets():
     _create_record("Shared A", REUSED_SAMPLE)
     _create_record("Shared B", REUSED_SAMPLE)
 
-    stale_cutoff = datetime.utcnow() - timedelta(days=400)
+    stale_cutoff = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(days=400)
     stale_secret = f"Ancient#{secrets.token_hex(4)}"
     protected = protect_password(stale_secret)
     with SessionLocal() as session:

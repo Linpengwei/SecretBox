@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
@@ -10,6 +11,7 @@ import httpx
 from pydantic import ValidationError
 
 from .config import settings
+from .hardening import assert_safe_upstream_url
 from .models import ProviderConfig, VaultRecord
 from .redaction import (
     AI_METADATA_FIELD_KEYS,
@@ -17,6 +19,7 @@ from .redaction import (
     REDACTED,
     cli_user_password_spans,
     is_secret_key,
+    pasted_cli_secret,
     redact_cli_secret_flags,
     redact_json_secret_values,
     redact_known_secrets,
@@ -26,9 +29,25 @@ from .redaction import (
     uri_spans,
 )
 from .schemas import VaultFieldPayload, fields_from_json
-from .security import decrypt_password, summarize_password_shape
+from .security import decrypt_password, decrypt_totp, scrub_totp_uris
 
 logger = logging.getLogger("secretbox.ai")
+
+# Resolve ties between already-matched services, e.g. "本地 Redis" when
+# several entries contain Redis. Never recall a record or send extra data
+# to a provider on the strength of an alias alone.
+_ENVIRONMENT_HINTS = tuple(
+    re.compile(rf"{label}|(?<![a-z0-9])(?:{aliases})(?![a-z0-9])")
+    for label, aliases in (
+        ("本地", r"local|localhost|loopback|127\.0\.0\.1"),
+        ("开发", "dev|development"),
+        ("测试", "test|testing|qa"),
+        ("预发", "staging|preprod"),
+        ("生产|线上", "prod|production"),
+        ("内网", "internal|intranet"),
+        ("只读", "readonly|read-only"),
+    )
+)
 
 
 @dataclass(slots=True)
@@ -54,18 +73,16 @@ class ParsedPastedSecret:
 
 
 class AIService:
-    SECRET_KEYS = {
-        "password", "passwd", "pwd", "secret", "secret_key", "secretkey",
-        "secret-key", "token", "sk", "sasl_password", "api_key", "apikey",
-        "aws_secret_access_key", "rabbitmq_password", "rediscli_auth",
-    }
     # Deterministic priority order for secret/username lookup; sets alone would
     # make multi-secret pastes resolve differently per process (PYTHONHASHSEED).
     SECRET_KEY_ORDER = (
         "password", "passwd", "pwd", "secret", "secret_key", "secretkey",
         "secret-key", "sasl_password", "rabbitmq_password", "rediscli_auth",
         "aws_secret_access_key", "api_key", "apikey", "token", "sk",
+        "secret_access_key", "client_secret", "pass", "passphrase", "license", "licence",
+        "serial_number", "wifi", "private_key",
     )
+    SECRET_KEYS = frozenset(SECRET_KEY_ORDER)
     USERNAME_KEYS = {"username", "user", "account", "login", "email", "sasl_username", "aws_access_key_id"}
     USERNAME_KEY_ORDER = ("username", "user", "account", "login", "email", "sasl_username", "aws_access_key_id")
     URL_KEYS = {"url", "uri", "dsn", "jdbc_url", "database_url", "redis_url", "endpoint", "s3_endpoint"}
@@ -74,6 +91,7 @@ class AIService:
     # "wifi密码" and "管理密码" both resolve to "password".
     CHINESE_KEY_ALIASES = {
         "密码": "password", "口令": "password", "密碼": "password",
+        "密码是": "password", "密码为": "password", "序列号": "serial_number", "序列號": "serial_number",
         "授权码": "password", "激活码": "password", "提取码": "password",
         "兑换码": "password", "卡密": "password", "购买码": "password",
         "秘钥": "secret_key", "密钥": "secret_key", "访问密钥": "secret_key",
@@ -115,16 +133,19 @@ class AIService:
     NL_VALUE_STOPWORDS = {
         "给你", "给你了", "发你", "发你了", "收好", "记好", "记一下", "记住了",
         "保存好", "备份好", "别弄丢", "别外传", "尽快改", "及时修改", "你们",
-        "自己连", "看好", "更新了", "修改了", "重置了", "改好了",
+        "自己连", "看好", "更新了", "修改了", "重置了", "改好了", "同上", "见群公告", "为空", "空",
+        "is", "was", "your", "my", "env", "reset", "expired", "changed", "forgot", "see", "ask", "true", "false",
+        "yes", "no", "on", "off", "none", "null", "tbd", "n/a", "[redacted]", "<password>", "your_password",
     }
     # Same natural-language style for non-secret keys ("账号是 pm_growth").
     NL_KV_RE = re.compile(
-        r"(密码|口令|密碼|密钥|秘钥|授权码|激活码|提取码|兑换码|卡密|账号|帐号|账户|用户名|用户|邮箱|网址|链接|地址)(?:是|为)\s*[「『\"']?([^\s，。；;，！!？?\"'（()）]+)"
+        r"(密码|口令|密碼|密钥|秘钥|授权码|激活码|提取码|兑换码|卡密|账号|帐号|账户|用户名|用户|邮箱|网址|链接|地址)(?:是|为)\s*[「『\"']?([^\s，。；;！？\"'（()）]+)"
     )
     # kv line: key may be CJK, separators cover half/full-width colon and equals.
     # Values may legitimately contain commas (kafka brokers, host lists).
     KV_PAIR_RE = re.compile(
-        r"([\u4e00-\u9fffA-Za-z_][\u4e00-\u9fffA-Za-z0-9_\-.]*?)\s*[:：=＝]\s*"
+        r"(?<![\u4e00-\u9fffA-Za-z0-9_\-.])"
+        r"([\u4e00-\u9fffA-Za-z_][\u4e00-\u9fffA-Za-z0-9_\-.]*)\s*[:：=＝]\s*"
         r"(\"[^\"]+\"|'[^']+'|[^\s]+)"
     )
     URI_SCHEME_RE = re.compile(r"^[a-z][a-z0-9+.\-]*://", re.IGNORECASE)
@@ -139,7 +160,16 @@ class AIService:
         notes: str | None,
         tags: list[str],
         fields: list[VaultFieldPayload],
+        totp_seed: str | None = None,
     ) -> EnrichedItem:
+        known = (primary_secret, totp_seed, *(f.value for f in fields if f.hidden))
+        # Keep known secrets out of searchable metadata, including manually
+        # supplied duplicates. Do not rewrite unrelated hand-written notes.
+        item_type = redact_known_secrets(item_type, *known)
+        template_type = redact_known_secrets(template_type, *known) if template_type else None
+        name = redact_known_secrets(name, *known) if name else None
+        notes = redact_known_secrets(notes, *known) if notes else None
+        tags = [redact_known_secrets(tag, *known) for tag in tags]
         heuristic = self._heuristic_enrichment(
             item_type=item_type,
             template_type=template_type,
@@ -156,13 +186,12 @@ class AIService:
         # that survive `sanitize_fields`, plus scrubbed name/notes/tags. Raw
         # paste text and `source_excerpt` never enter a prompt.
         payload = {
-            "item_type": item_type,
-            "template_type": template_type,
-            "name": self.sanitize_free_text(name, primary_secret),
-            "notes": self.sanitize_free_text(notes, primary_secret),
-            "tags": [self.sanitize_free_text(str(tag), primary_secret) for tag in tags],
-            "fields": self._ai_fields(fields, primary_secret),
-            "secret_shape": summarize_password_shape(primary_secret),
+            "item_type": self.sanitize_free_text(item_type, *known),
+            "template_type": self.sanitize_free_text(template_type, *known),
+            "name": self.sanitize_free_text(name, *known),
+            "notes": self._ai_notes(notes, fields, *known),
+            "tags": [self.sanitize_free_text(str(tag), *known) for tag in tags],
+            "fields": self._ai_fields(fields, *known),
         }
         try:
             response = await self._chat_completion(
@@ -183,18 +212,18 @@ class AIService:
             # Model output is untrusted too: secret-class field keys are
             # dropped and every free-text value is scrubbed before storage.
             merged_fields = self._merge_fields(
-                heuristic.fields,
-                self._llm_fields(parsed.get("fields"), primary_secret),
+                self._llm_fields(parsed.get("fields"), *known),
+                heuristic.fields,  # The model may add metadata, never replace user fields.
             )
             return EnrichedItem(
-                item_type=str(parsed.get("item_type") or heuristic.item_type),
-                template_type=parsed.get("template_type") or heuristic.template_type,
-                name=self.sanitize_free_text(str(parsed.get("name") or heuristic.name), primary_secret),
-                notes=self.sanitize_free_text(str(parsed.get("notes") or heuristic.notes), primary_secret),
+                item_type=self.sanitize_free_text(str(parsed.get("item_type") or heuristic.item_type), *known),
+                template_type=self.sanitize_free_text(parsed.get("template_type"), *known) or heuristic.template_type,
+                name=self.sanitize_free_text(str(parsed.get("name") or heuristic.name), *known),
+                notes=self.sanitize_free_text(str(parsed.get("notes") or heuristic.notes), *known),
                 tags=[
                     scrubbed
                     for tag in (parsed.get("tags") if isinstance(parsed.get("tags"), list) else heuristic.tags)
-                    if (scrubbed := self.sanitize_free_text(str(tag), primary_secret))
+                    if (scrubbed := self.sanitize_free_text(str(tag), *known))
                 ],
                 fields=merged_fields,
             )
@@ -211,6 +240,7 @@ class AIService:
         and again at the AI boundary on name / notes / tags."""
         if not text or not isinstance(text, str):
             return ""
+        text, _ = scrub_totp_uris(text)
         scrubbed = strip_uri_credentials(text)
         scrubbed = self.redact_secret_values(scrubbed)
         return redact_known_secrets(scrubbed, *secrets)
@@ -264,9 +294,21 @@ class AIService:
                 merged[-1][1] = max(merged[-1][1], end)
             else:
                 merged.append([start, end])
-        for start, end in reversed(merged):
-            text = text[:start] + REDACTED + text[end:]
-        return text
+        chunks = []
+        previous = 0
+        for start, end in merged:
+            chunks.extend((text[previous:start], REDACTED))
+            previous = end
+        chunks.append(text[previous:])
+        return "".join(chunks)
+
+    def _ai_notes(self, notes: str | None, fields: list[VaultFieldPayload], *known: str | None) -> str:
+        # Legacy raw-paste records can reuse the first part of a scrubbed
+        # source excerpt as their local description. Do not forward it via a
+        # different field when the owner opts into model-assisted search.
+        if not notes or any(f.key == "source_excerpt" and f.value.startswith(notes) for f in fields):
+            return ""
+        return self.sanitize_free_text(notes, *known)
 
     def _ai_fields(self, fields: list[VaultFieldPayload], *secrets: str | None) -> list[dict[str, str]]:
         """Whitelist projection of record fields for AI context: metadata keys
@@ -275,46 +317,56 @@ class AIService:
         projected: list[dict[str, str]] = []
         for field in fields:
             key = (field.key or "").strip().lower()
-            if key not in AI_METADATA_FIELD_KEYS or is_secret_key(key):
+            if field.hidden or key not in AI_METADATA_FIELD_KEYS or is_secret_key(key) or is_secret_key(field.semantic):
                 continue
             value = self.sanitize_free_text(field.value, *secrets)
             if value:
                 projected.append({"key": key, "value": value})
         return projected
 
-    def _llm_fields(self, raw_fields: object, primary_secret: str) -> list[VaultFieldPayload]:
+    def _llm_fields(self, raw_fields: object, *known: str | None) -> list[VaultFieldPayload]:
         """Fields proposed by the model: secret-class keys are refused outright,
         the rest keep their shape but never carry a known secret."""
         if not isinstance(raw_fields, list):
             return []
         accepted: list[VaultFieldPayload] = []
         for item in raw_fields:
-            if not isinstance(item, dict) or is_secret_key(str(item.get("key"))) or is_secret_key(item.get("semantic")):
+            if not isinstance(item, dict) or is_secret_key(str(item.get("key"))) or is_secret_key(str(item.get("semantic") or "")):
                 continue
             try:
                 field = VaultFieldPayload(**item)
             except (ValidationError, TypeError):
                 continue
-            field.value = self.sanitize_free_text(field.value, primary_secret)
+            key = field.key.strip().lower()
+            if (field.hidden or not key or key == "source_excerpt" or is_secret_key(field.label)
+                    or self.sanitize_free_text(key, *known) != key or redact_known_secrets(field.key, *known) != field.key):
+                continue
+            for attr in ("label", "value", "section", "value_type", "semantic"):
+                text = getattr(field, attr)
+                if text:
+                    setattr(field, attr, self.sanitize_free_text(text, *known))
             accepted.append(field)
         return accepted
 
     def parse_pasted_secret(self, pasted_text: str | None) -> ParsedPastedSecret:
         raw = (pasted_text or "").strip()
-        lowered = raw.lower()
         kv_pairs = self._extract_key_values(raw)
-
-        template_type = self._detect_template_type(lowered, kv_pairs)
+        secret = self._extract_secret(kv_pairs, raw)
+        if secret is not None and self._is_placeholder(secret):
+            secret = None
+        redacted_excerpt = self._redact_excerpt(raw, secret)
+        # Secrets can themselves contain product names. Classify only the
+        # scrubbed context and field labels, so the type cannot reflect them.
+        template_type = self._detect_template_type((redacted_excerpt or "").lower(), kv_pairs)
         item_type = "login" if template_type == "account" else "secret"
 
         fields: list[VaultFieldPayload] = []
         tags = [template_type] if template_type else ["custom"]
-        secret = self._extract_secret(kv_pairs, raw)
 
         if template_type == "redis":
             fields.extend(self._parse_redis_fields(raw, kv_pairs))
         elif template_type == "database":
-            fields.extend(self._parse_database_fields(raw, kv_pairs))
+            fields.extend(self._parse_database_fields(raw, kv_pairs, redacted_excerpt or ""))
         elif template_type == "s3":
             fields.extend(self._parse_s3_fields(kv_pairs))
         elif template_type == "kafka":
@@ -330,7 +382,6 @@ class AIService:
         if username and not any(field.key == "username" for field in fields):
             fields.insert(0, self._field("username", "Username", username, semantic="username", section="Auth", order=0))
 
-        redacted_excerpt = self._redact_excerpt(raw, secret)
         if redacted_excerpt and not any(field.key == "source_excerpt" for field in fields):
             fields.append(
                 self._field(
@@ -359,36 +410,39 @@ class AIService:
             redacted_excerpt=redacted_excerpt,
         )
 
-    def sanitize_fields(self, fields: list[VaultFieldPayload], primary_secret: str | None) -> list[VaultFieldPayload]:
+    def sanitize_fields(
+        self, fields: list[VaultFieldPayload], primary_secret: str | None, totp_seed: str | None = None,
+    ) -> list[VaultFieldPayload]:
         """Strip secret material from client- or parser-supplied fields before
         anything is stored or forwarded: URL-style fields never carry
         credentials, no field echoes the primary secret in any encoded form,
         free-text excerpts get the full scrub, and a secret-class key marks the
         field `hidden` so clients conceal it and the AI whitelist drops it."""
-        sanitized: list[VaultFieldPayload] = []
+        sanitized = []
         for field in fields:
-            value = field.value or ""
-            if field.key == "source_excerpt":
-                value = self.sanitize_free_text(value, primary_secret)
-            elif field.value_type == "url" or field.key in self.URL_KEYS:
-                value = strip_uri_credentials(value)
-            if primary_secret:
-                value = redact_known_secrets(value, primary_secret)
-            # Parser-supplied fields are untrusted too: a value can carry a
-            # credential even when its key was not recognized as secret-class.
-            value = self.sanitize_free_text(value, primary_secret)
-            sanitized.append(
-                VaultFieldPayload(
-                    key=field.key,
-                    label=field.label,
-                    value=value,
-                    value_type=field.value_type,
-                    semantic=field.semantic,
-                    hidden=field.hidden or is_secret_key(field.key) or is_secret_key(field.semantic),
-                    section=field.section,
-                    order=field.order,
-                )
-            )
+            hidden = field.hidden or is_secret_key(field.key) or is_secret_key(field.semantic)
+            # A deliberately concealed value is an opaque credential, not
+            # prose. A token beginning with "password=" must round-trip.
+            if hidden and field.key.lower() not in self.URL_KEYS and field.value_type.lower() != "url":
+                value, _ = scrub_totp_uris(field.value)
+                value = redact_known_secrets(value, totp_seed)
+            else:
+                value = self.sanitize_free_text(field.value, primary_secret, totp_seed)
+            sanitized.append(field.model_copy(update={"value": value, "hidden": hidden}))
+
+        # Labels, sections and semantic hints are all stored in metadata too.
+        hidden_values = [f.value for f in sanitized if f.hidden and f.value and f.value != REDACTED]
+        known = (primary_secret, totp_seed, *hidden_values)
+        for field in sanitized:
+            if not field.hidden:
+                field.value = redact_known_secrets(field.value, *hidden_values)
+            for attr in ("key", "label", "section", "value_type", "semantic"):
+                text = getattr(field, attr)
+                if text:
+                    # A one-character password must not rename identifiers
+                    # such as "database" or change a URL's rendering type.
+                    matches = (s for s in known if s and (len(s) >= 4 or text == s))
+                    setattr(field, attr, redact_known_secrets(text, *matches))
         return sanitized
 
     async def rerank_candidates(
@@ -406,11 +460,17 @@ class AIService:
         # A pasted password that did not match a fingerprint (typo, or a secret
         # that simply is not in this vault) falls through to this path. It must
         # not be handed to a model as "the query": rank locally instead.
-        if self._looks_like_secret(query):
+        if (self._looks_like_secret(query) or self.sanitize_free_text(query) != query
+                or any(not item.allows_ai_metadata for item in candidates)):
             return self._heuristic_rerank(query, candidates)
 
         # Same whitelist projection as enrichment (see `_ai_render`).
-        rendered = [self._ai_render(candidate) for candidate in candidates]
+        rendered = []
+        for candidate in candidates:
+            metadata = self._ai_render(candidate, query)
+            if metadata is None:
+                return self._heuristic_rerank(query, candidates)
+            rendered.append(metadata)
         try:
             response = await self._chat_completion(
                 provider=provider,
@@ -422,21 +482,30 @@ class AIService:
                 user_prompt=f"Query: {query}\nCandidates: {json.dumps(rendered, ensure_ascii=True)}",
             )
             parsed = json.loads(response)
-            items = parsed.get("results", [])
-            return [(item["id"], item.get("reason", "AI semantic match")) for item in items]
+            # Accept a ranking only. Ignore invented IDs, repeated results
+            # and model-supplied free text. Fill omissions by local relevance.
+            local = self._heuristic_rerank(query, candidates)
+            allowed = dict(local)
+            ranked = []
+            for item in parsed.get("results", []):
+                key = item.get("id")
+                if key in allowed:
+                    ranked.append((key, "AI semantic match"))
+                    del allowed[key]
+            return ranked + list(allowed.items())
         except Exception as error:
-            logger.warning("AI rerank failed, using fallback ordering: %s", type(error).__name__)
-            return [(candidate.id, "fallback ordering") for candidate in candidates]
+            logger.warning("AI rerank failed, using local ranking: %s", type(error).__name__)
+            return self._heuristic_rerank(query, candidates)
 
     @staticmethod
     def _looks_like_secret(query: str) -> bool:
-        """Single token, long, mixing at least three character classes — the
-        shape of a pasted credential rather than something a person types to
-        search with. Deliberately biased towards "yes": the only cost is a
-        local ranking instead of a model ranking."""
-        text = query.strip()
-        if not text or any(character.isspace() for character in text):
-            return False
+        """Keep mixed prose containing a credential-like token local too."""
+        return any(AIService._credential_token(text) for text in query.split())
+
+    @staticmethod
+    def _credential_token(text: str) -> bool:
+        if re.fullmatch(r"[A-Za-z2-7]{16,}={0,6}", text) and any(ch.isdigit() for ch in text):
+            return True
         classes = sum(
             (
                 any(character.islower() for character in text),
@@ -447,11 +516,20 @@ class AIService:
         )
         return len(text) >= 12 and classes >= 3
 
-    def _ai_render(self, record: VaultRecord) -> dict[str, object]:
+    def _ai_render(self, record: VaultRecord, query: str) -> dict[str, object] | None:
         """Whitelist projection of one stored record for the rerank prompt. The
         record's own secret is decrypted here only to scrub it (in every
         encoded form) from the metadata about to be sent."""
-        secret = self._stored_secret(record)
+        _, fields = record.read_fields()
+        totp = decrypt_totp(record.totp_encrypted) if record.totp_encrypted else None
+        secret = (
+            decrypt_password(record.encrypted_password),
+            str(totp["secret"]) if totp else None,
+            *(field.value for field in fields if field.hidden),
+        )
+        if (redact_known_secrets(query, *secret) != query
+                or (totp and str(totp["secret"]).lower() in query.lower())):
+            return None
         tags = []
         for tag in self._stored_tags(record):
             scrubbed = self.sanitize_free_text(tag, *secret)
@@ -459,21 +537,12 @@ class AIService:
                 tags.append(scrubbed)
         return {
             "id": record.id,
-            "item_type": record.record_type,
+            "item_type": self.sanitize_free_text(record.record_type, *secret),
             "name": self.sanitize_free_text(record.title, *secret),
-            "notes": self.sanitize_free_text(record.description, *secret),
+            "notes": self._ai_notes(record.description, fields, *secret),
             "tags": tags,
-            "fields": self._ai_fields(fields_from_json(record.fields_json)[1], *secret),
+            "fields": self._ai_fields(fields, *secret),
         }
-
-    @staticmethod
-    def _stored_secret(record: VaultRecord) -> tuple[str | None]:
-        """The record's decrypted secret, or `(None,)` when the current key
-        cannot read it. Only ever used as a scrub input."""
-        try:
-            return (decrypt_password(record.encrypted_password),)
-        except Exception:
-            return (None,)
 
     @staticmethod
     def _stored_tags(record: VaultRecord) -> list[str]:
@@ -483,7 +552,18 @@ class AIService:
             return []
         return [str(tag) for tag in tags]
 
-    def _query_tokens(self, query: str) -> list[str]:
+    @classmethod
+    def search_document(cls, record: VaultRecord) -> tuple[str, str, str]:
+        """Search visible data, never JSON attributes, ciphertext or hidden values."""
+        template, fields = fields_from_json(record.fields_json)
+        parts = [*cls._stored_tags(record), record.username, record.record_type, template]
+        for field in fields:
+            if not field.hidden:
+                parts.extend((field.key, field.label, field.value))
+        metadata = "\n".join(part for part in parts if part)
+        return (record.title or "").lower(), (record.description or "").lower(), metadata.lower()
+
+    def query_tokens(self, query: str) -> list[str]:
         """Split a search query into matchable tokens: latin/digit words plus
         Chinese character bigrams (with stop-character grams dropped)."""
         lowered = (query or "").lower()
@@ -505,26 +585,17 @@ class AIService:
                 gram = segment[i : i + 2]
                 if not re.search(r"[的了是吧呢吗啊嘛哦我你他她它么之乎与跟就也]", gram):
                     add(gram)
-        return tokens
+        # Bound both the SQL predicate and scoring work for a long query.
+        return tokens[:24]
 
     def _heuristic_rerank(self, query: str, candidates: list[VaultRecord]) -> list[tuple[str, str]]:
         """Token-overlap scoring over title/description/metadata. Metadata only —
         the plaintext secret never participates in ranking."""
-        tokens = self._query_tokens(query)
-        if not tokens:
-            return [(candidate.id, "fallback ordering") for candidate in candidates]
+        phrase = query.strip().lower()
+        tokens = self.query_tokens(phrase)
+        hints = [pattern for pattern in _ENVIRONMENT_HINTS if pattern.search(phrase)]
 
-        docs: list[tuple[str, str, str]] = []
-        for candidate in candidates:
-            title = (candidate.title or "").lower()
-            description = (candidate.description or "").lower()
-            meta = " ".join(
-                part
-                for part in [candidate.tags, candidate.username, candidate.record_type, candidate.fields_json]
-                if part
-            ).lower()
-            docs.append((title, description, meta))
-
+        docs = [self.search_document(candidate) for candidate in candidates]
         doc_count = len(docs)
         weights: dict[str, float] = {}
         for token in tokens:
@@ -535,8 +606,16 @@ class AIService:
             else:
                 weights[token] = 1.0 + 3.0 * (doc_count - df) / max(doc_count, 1)
 
-        scored: list[tuple[float, int, str, str]] = []
-        for index, (candidate, (title, description, meta)) in enumerate(zip(candidates, docs, strict=True)):
+        scored: list[tuple[int, float, int, str]] = []
+        for candidate, (title, description, meta) in zip(candidates, docs, strict=True):
+            # An exact title wins even when another record repeats every
+            # word in its notes and tags. Preserve the input order on ties.
+            if title == phrase:
+                match = 3
+            elif phrase in title:
+                match = 2
+            else:
+                match = int(phrase in meta.splitlines())
             score = 0.0
             for token in tokens:
                 weight = weights[token]
@@ -546,13 +625,12 @@ class AIService:
                     score += 2.0 * weight
                 if token in meta:
                     score += 1.0 * weight
-            scored.append((-score, index, candidate.id, "keyword semantic match"))
-        scored.sort(key=lambda item: (item[0], item[1]))
-        return [(record_id, reason) for _, _, record_id, reason in scored]
+            context = sum(any(hint.search(part) for part in (title, description, meta)) for hint in hints)
+            scored.append((match, score, context, candidate.id))
+        scored.sort(key=lambda item: item[:3], reverse=True)
+        return [(record_id, "keyword semantic match") for _, _, _, record_id in scored]
 
     async def _chat_completion(self, provider: ProviderConfig, system_prompt: str, user_prompt: str) -> str:
-        base_url = provider.base_url.rstrip("/")
-        url = f"{base_url}/chat/completions"
         payload = {
             "model": provider.model,
             "messages": [
@@ -562,15 +640,8 @@ class AIService:
             "temperature": 0.1,
             "response_format": {"type": "json_object"},
         }
-        async with httpx.AsyncClient(timeout=settings.ai_timeout_seconds) as client:
-            response = await client.post(
-                url,
-                headers={"Authorization": f"Bearer {provider.api_key}"},
-                json=payload,
-            )
-            response.raise_for_status()
-            body = response.json()
-            return body["choices"][0]["message"]["content"]
+        body = await self._post_completion(provider, payload, settings.ai_timeout_seconds)
+        return body["choices"][0]["message"]["content"]
 
     async def forward_chat_completion(self, provider: ProviderConfig, payload: dict) -> dict:
         """AI gateway passthrough: forward an OpenAI-compatible chat
@@ -578,16 +649,25 @@ class AIService:
         key. The payload is forwarded as given (the route enforces the
         server-side model); the caller is responsible for audit logging, and
         the response body is returned to the client verbatim."""
-        base_url = provider.base_url.rstrip("/")
-        url = f"{base_url}/chat/completions"
-        async with httpx.AsyncClient(timeout=max(settings.ai_timeout_seconds, 60.0)) as client:
+        return await self._post_completion(provider, payload, max(settings.ai_timeout_seconds, 60.0))
+
+    @staticmethod
+    async def _post_completion(provider: ProviderConfig, payload: dict, timeout: float) -> dict:
+        # Revalidate DNS for configurations saved by an older server. Keep
+        # the blocking resolver off the request loop.
+        await asyncio.to_thread(assert_safe_upstream_url, provider.base_url)
+        url = f"{provider.base_url.rstrip('/')}/chat/completions"
+        async with httpx.AsyncClient(timeout=timeout, trust_env=False, follow_redirects=False) as client:
             response = await client.post(
                 url,
                 headers={"Authorization": f"Bearer {provider.api_key}"},
                 json=payload,
             )
             response.raise_for_status()
-            return response.json()
+            body = response.json()
+            if not isinstance(body, dict):
+                raise ValueError("Invalid AI response")
+            return body
 
     def _heuristic_enrichment(
         self,
@@ -633,7 +713,7 @@ class AIService:
 
     def _field_value(self, fields: list[VaultFieldPayload], key: str) -> str | None:
         for field in fields:
-            if field.key == key or field.semantic == key:
+            if not field.hidden and (field.key == key or field.semantic == key):
                 return field.value or None
         return None
 
@@ -646,12 +726,29 @@ class AIService:
                 return canonical
         return normalized
 
+    # Match the Swift engine's value boundaries on the legacy raw-paste
+    # endpoint. ASCII ! and ? can be inside a password. Quoted and explicit
+    # values are literal, while trailing instructions are not credentials.
+    _PROSE = re.compile(r"(?:[你我他她它这那就若请别]|记得|千万|务必|然后|之后|如果|如需|下次|不要)[一-鿿]{2}")
+
+    @classmethod
+    def _secret_prefix(cls, value: str) -> str:
+        tail = re.search(r"[，（。；！？]", value)
+        if tail and tail.start() > 0:
+            rest = value[tail.end():].rstrip("。，；！？")
+            if tail[0] == "（" or re.search(r"[，（。；！？]", rest) or len(re.findall(r"[一-鿿]", rest)) > 6:
+                return value[:tail.start()]
+        onset = cls._PROSE.search(value, 2)
+        return value[:onset.start()] if onset else value
+
     def _extract_key_values(self, raw: str) -> dict[str, str]:
         pairs: dict[str, str] = {}
         for line in re.split(r"[\n;；]+", raw):
             line = line.strip()
             if not line or PGPASS_LINE_RE.fullmatch(line):
                 continue
+            # Typographic quotes are common when copying from a rich-text app.
+            line = re.sub(r'“([^”]+)”(\s*[:：=＝]\s*)“([^”]+)”', r'\1\2"\3"', line)
             blocked_spans = uri_spans(line) + cli_user_password_spans(line)
 
             matches = list(self.KV_PAIR_RE.finditer(line)) or [
@@ -664,7 +761,14 @@ class AIService:
                 if any(start <= match.start() < end for start, end in blocked_spans):
                     continue
                 key = self._canonical_key(match.group(1))
-                value = match.group(2).strip().strip("'\"")
+                raw_value = match.group(2).strip()
+                value = raw_value.strip("'\"")
+                if is_secret_key(key) and value == raw_value:
+                    value = self._secret_prefix(value)
+                    if "应用专用密码" in match.group(1) and (
+                        grouped := re.fullmatch(r"[A-Za-z]{4}(?: [A-Za-z]{4}){3}", line[match.start(2):])
+                    ):
+                        value = grouped[0]
                 # First occurrence wins so multi-account pastes keep their first
                 # credential block intact instead of overwriting with the last.
                 if value and key not in pairs:
@@ -675,9 +779,12 @@ class AIService:
         keys = set(kv_pairs)
         if "amqp://" in lowered or "rabbitmq" in lowered or "vhost" in keys:
             return "custom"
-        if "redis://" in lowered or "redis" in lowered or {"db", "host", "port"} <= keys and "redis" in lowered:
+        if ("database_url" in keys or "jdbc_url" in keys or "[database]" in lowered
+                or "只读库" in lowered or PGPASS_LINE_RE.search(lowered)):
+            return "database"
+        if "redis" in lowered:
             return "redis"
-        if "kafka" in lowered or "brokers" in keys or "sasl_password" in keys or "topic" in keys:
+        if "kafka" in lowered or "brokers" in keys or "sasl_password" in keys or "topic=" in lowered:
             return "kafka"
         if (
             "s3" in lowered
@@ -686,11 +793,11 @@ class AIService:
             or "s3_endpoint" in keys
             or "对象存储" in lowered
             or "存储桶" in lowered
-            or "素材桶" in lowered
+            or "素材桶" in lowered or "存档桶" in lowered
         ):
             return "s3"
         if (
-            any(token in lowered for token in ["postgres", "postgresql://", "mysql", "mariadb", "clickhouse", "oracle", "sqlserver", "jdbc:", "mongodb://"])
+            any(token in lowered for token in ["postgres", "postgresql://", "mysql", "mariadb", "clickhouse", "oracle", "sqlserver", "jdbc:", "mongodb://", "mongodb+srv://"])
             or "database" in keys
             or "数据库" in lowered
             or ("engine" in keys and kv_pairs.get("engine") not in {"rabbitmq"})
@@ -708,46 +815,74 @@ class AIService:
         if (
             any(token in lowered for token in ["github", "gitlab", "slack", "account", "login"])
             or {"service", "account", "email"} & keys
+            or ({"user", "username"} & keys and "https://" in lowered and not {"endpoint", "url", "provider"} & keys)
+            or ("owner" in keys and "@" in kv_pairs["owner"])
             or any(token in lowered for token in ["网站", "网址", "登录", "登陆", "后台", "门户", "账号", "帐号", "账户", "邮箱", "用户名", "平台", "地址"])
         ):
             return "account"
         return None
 
+    def _is_placeholder(self, value: str) -> bool:
+        return (
+            value.lower() in self.NL_VALUE_STOPWORDS
+            or value.startswith(("${", "$(", "{{"))
+            or re.fullmatch(r"[*•]+|x{3,}", value, re.IGNORECASE) is not None
+            or re.search(r"妥善保管|请勿|见群公告|统一更换|每月轮换|另行发送", value) is not None
+        )
+
     def _extract_secret(self, kv_pairs: dict[str, str], raw: str) -> str | None:
+        if raw.startswith("{"):
+            try:
+                document = json.loads(raw)
+            except (ValueError, RecursionError):
+                document = None
+            if isinstance(document, dict):
+                for key in self.SECRET_KEY_ORDER:
+                    value = document.get(key)
+                    if isinstance(value, str) and value:
+                        return value
+
         for key in self.SECRET_KEY_ORDER:
             value = kv_pairs.get(key)
             if value:
                 return value
+
+        # Namespaced assignments keep their literal value. The presence of
+        # an unrelated URL on a different line never enables URL decoding.
+        for key, value in kv_pairs.items():
+            if key.endswith(("_password", "_passphrase", "_api_key")) and is_secret_key(key):
+                return value
+        if "code" in kv_pairs and re.search(r"许可|授权|licen[cs]e", raw, re.IGNORECASE):
+            return kv_pairs["code"]
+        if cli_secret := pasted_cli_secret(raw):
+            return cli_secret
 
         # `.pgpass` has no key names: host:port:database:user:password.
         pgpass_match = PGPASS_LINE_RE.search(raw)
         if pgpass_match:
             return pgpass_match.group(5)
 
-        # URI-embedded secrets: allow the empty-username form ("redis://:pwd@host")
-        # and percent-decode, since URIs carry the URL-encoded password.
-        redis_url_match = re.search(r"redis://(?:[^:@/\s]*:)?(?P<secret>[^@/\s]+)@[^/\s]+(?:/(?P<db>\d+))?", raw, re.IGNORECASE)
-        if redis_url_match:
-            return unquote(redis_url_match.group("secret"))
+        # Decode only the credential portion of a URI. Preserve literal "+"
+        # and percent sequences outside the URI, including .env assignments.
+        for userinfo in re.finditer(r"\b([\w+.-]+)://([^/\s?]+)@", raw):
+            username, separator, password = userinfo[2].partition(":")
+            if separator and password:
+                return unquote(password)
+            if userinfo[1].lower() in {"redis", "rediss"} and username:
+                return unquote(username)
+        for start, end in uri_spans(raw):
+            uri = raw[start:end]
+            for param in re.finditer(r"[?&;]([^=?&#]+)=([^&#\s]+)", uri):
+                if self._canonical_key(unquote(param[1])) in self.SECRET_KEYS:
+                    return unquote(param[2])
 
-        db_url_match = re.search(r"(?:postgresql|postgres|mysql|mariadb|clickhouse|mongodb)://(?:[^:@/\s]*:)?(?P<secret>[^@/\s]+)@[^/\s]+", raw, re.IGNORECASE)
-        if db_url_match:
-            return unquote(db_url_match.group("secret"))
+        if "redis_auth" in kv_pairs:
+            return kv_pairs["redis_auth"]
 
-        amqp_match = re.search(r"amqp://(?:[^:@/\s]*:)?(?P<secret>[^@/\s]+)@[^/\s]+", raw, re.IGNORECASE)
-        if amqp_match:
-            return unquote(amqp_match.group("secret"))
-
-        # "password=x" tokens. Stop at "&" so query strings ("...&ssl=true") are not
-        # swallowed, and percent-decode only inside URL context so plain .env
-        # passwords that legitimately contain "%40" stay intact.
-        scheme_secret_match = re.search(r"(?:password|passwd|pwd|secret|token)\s*[:：=＝]\s*([^\s,；;&，]+)", raw, re.IGNORECASE)
-        if scheme_secret_match:
-            value = scheme_secret_match.group(1).strip().strip("'\"")
-            if "%" in value and "://" in raw:
-                value = unquote(value)
-            return value
-
+        # A path or endpoint is metadata, even when its label mentions a
+        # password or token. Keep it out of the prose and bare-value fallback.
+        if any(is_secret_key(key) and key.endswith(("_file", "_path", "_url")) for key in kv_pairs):
+            return None
         natural_match = self._natural_language_secret(raw)
         if natural_match:
             return natural_match
@@ -774,12 +909,12 @@ class AIService:
         return candidate
 
     def _natural_language_secret(self, raw: str) -> str | None:
-        for pattern in self.NL_SECRET_PATTERNS:
+        for pattern in self.NL_REDACT_PATTERNS:
             match = pattern.search(raw)
             if match:
                 plausible = self._plausible_secret_value(match.group(1))
                 if plausible:
-                    return plausible
+                    return self._secret_prefix(plausible)
         return None
 
     def _next_line_secret(self, raw: str) -> str | None:
@@ -802,7 +937,7 @@ class AIService:
         text = raw.strip()
         if not text or len(text) > 72:
             return None
-        if self.URI_SCHEME_RE.match(text):
+        if self.URI_SCHEME_RE.match(text) or self.KV_PAIR_RE.search(text) or text.startswith(("ssh-", "ecdsa-")):
             return None
         if not re.search(r"[A-Za-z0-9]", text):
             return None
@@ -841,9 +976,9 @@ class AIService:
             fields.append(self._field("url", "URL", url, value_type="url", semantic="uri", section="Connection", order=4))
         return fields
 
-    def _parse_database_fields(self, raw: str, kv_pairs: dict[str, str]) -> list[VaultFieldPayload]:
+    def _parse_database_fields(self, raw: str, kv_pairs: dict[str, str], context: str) -> list[VaultFieldPayload]:
         fields: list[VaultFieldPayload] = []
-        engine = self._lookup_value(kv_pairs, {"engine", "driver"}) or self._detect_database_engine(raw.lower())
+        engine = self._lookup_value(kv_pairs, {"engine", "driver"}) or self._detect_database_engine(context.lower())
         if engine:
             fields.append(self._field("engine", "Engine", engine, semantic="engine", section="Connection", order=1))
         if host := self._lookup_value(kv_pairs, {"host", "hostname"}):
@@ -855,11 +990,14 @@ class AIService:
 
         url_value = self._lookup_value(kv_pairs, self.URL_KEYS)
         if not url_value:
-            uri_match = re.search(r"((?:postgresql|postgres|mysql|mariadb|clickhouse|mongodb)://[^\s]+)", raw, re.IGNORECASE)
+            uri_match = re.search(r"((?:postgresql|postgres|mysql|mariadb|clickhouse|mongodb(?:\+srv)?)://[^\s]+)", raw, re.IGNORECASE)
             if uri_match:
                 url_value = uri_match.group(1)
         if url_value:
-            parsed = urlparse(url_value)
+            try:
+                parsed = urlparse(url_value)
+            except ValueError:
+                return fields
             if parsed.hostname and not any(field.key == "host" for field in fields):
                 fields.append(self._field("host", "Host", parsed.hostname, semantic="host", section="Connection", order=2))
             try:
@@ -939,7 +1077,7 @@ class AIService:
     def _derive_name(self, template_type: str | None, kv_pairs: dict[str, str], fields: list[VaultFieldPayload]) -> str | None:
         target = self._lookup_value(kv_pairs, {"service", "bucket", "host", "database", "account", "provider"})
         if template_type == "database" and target:
-            engine = self._lookup_value(kv_pairs, {"engine", "driver"}) or self._detect_database_engine(" ".join(kv_pairs.values()).lower())
+            engine = self._lookup_value(kv_pairs, {"engine", "driver"}) or self._field_value(fields, "engine")
             if engine:
                 return f"{engine.upper()} {target}"
         if template_type and target:

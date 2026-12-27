@@ -179,7 +179,6 @@ nonisolated enum CaptureClassification {
         if let secret, !secret.isEmpty {
             append(.secret, "secret_present", "true")
             append(.secret, "secret_carrier", secretCarrier(labels: labels, hasURICredential: hasURICredential))
-            append(.secret, "secret_suffix", String(secret.suffix(min(4, secret.count))))
         }
 
         return deduplicated(signals)

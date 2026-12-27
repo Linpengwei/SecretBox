@@ -83,23 +83,75 @@ final class SecretBoxAppModel: ObservableObject {
         VaultBrowserFilter(id: "favorites", title: "Recent", systemImage: "clock"),
     ]
 
-    @Published var serverURL: String {
-        didSet { defaults.set(serverURL, forKey: Self.serverURLKey) }
+    @Published private(set) var serverURL: String
+    @Published private var api: SecretBoxAPI?
+    @Published private(set) var connectionMessage = ""
+    var serverEnabled: Bool { api != nil }
+    var activeVaultName: String { serverEnabled ? serverURL : "On this device" }
+    var deletionNotice: String {
+        serverEnabled ? "Move this record to Trash on the server. You can restore it from the dashboard."
+                      : "Permanently delete this record from this device. This cannot be undone."
+    }
+    private let connectionStore: RecordStoring
+    private let apiConfiguration: () -> URLSessionConfiguration
+    private var pendingAPI: SecretBoxAPI?
+    private var sessionID = UUID()
+    private var selectionID = UUID()
+    private var searchID = UUID()
+    private var serverInventory: [VaultRecord] = []
+
+    #if os(macOS)
+    private var activityMonitor: Any?
+    private var deviceObservers = Set<AnyCancellable>()
+    private var lastActivity = ContinuousClock.now
+    private var idleTask: Task<Void, Never>?
+
+    /// Installed once for the app's lifetime, including when only the menu
+    /// bar is visible. Observe activity times only, never keystroke content.
+    func monitorDevice() {
+        guard activityMonitor == nil else { return }
+        let events: NSEvent.EventTypeMask = [.keyDown, .leftMouseDown, .rightMouseDown, .scrollWheel, .leftMouseDragged]
+        activityMonitor = NSEvent.addLocalMonitorForEvents(matching: events) { [weak self] event in
+            self?.noteActivity()
+            return event
+        }
+        let center = NSWorkspace.shared.notificationCenter
+        for notification in [NSWorkspace.willSleepNotification, NSWorkspace.screensDidSleepNotification,
+                             NSWorkspace.sessionDidResignActiveNotification] {
+            center.publisher(for: notification)
+                .sink { [weak self] _ in self?.lock() }
+                .store(in: &deviceObservers)
+        }
+        NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)
+            .sink { [weak self] _ in self?.lock() }
+            .store(in: &deviceObservers)
     }
 
-    @Published var serverEnabled: Bool {
-        didSet {
-            defaults.set(serverEnabled, forKey: Self.serverEnabledKey)
-            if serverEnabled {
-                Task { await bootstrap() }
-            } else {
-                searchResults = localRecords
-                selectedSearchRecord = localRecords.first
-                latestSavedRecord = localRecords.first ?? latestSavedRecord
-                statusMessage = "Local-only mode"
+    func noteActivity(at now: ContinuousClock.Instant = .now) {
+        guard isAuthenticated else { return }
+        if lockIfIdle(at: now) { return }
+        lastActivity = now
+    }
+
+    @discardableResult
+    func lockIfIdle(at now: ContinuousClock.Instant = .now) -> Bool {
+        guard isAuthenticated, now - lastActivity >= .seconds(300) else { return false }
+        lock()
+        return true
+    }
+
+    private func startIdleLock() {
+        lastActivity = .now
+        guard activityMonitor != nil else { return }
+        idleTask?.cancel()
+        idleTask = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(5)) } catch { return }
+                if self?.lockIfIdle() != false { return }
             }
         }
     }
+    #endif
 
     @Published var browserFilterID = "all"
     @Published var selectedTypeID = "s3"
@@ -113,8 +165,10 @@ final class SecretBoxAppModel: ObservableObject {
     @Published var pastedNoteOverride = ""
     @Published var pastedFieldOverrides: [String: String] = [:]
     @Published var recordFields: [String: String] = [:]
+    // Clearing a value during an edit must not remove the control under the cursor.
+    private var originalFieldKeys: Set<String> = []
     // The value map alone cannot carry VaultField.hidden through an edit.
-    private var recordHiddenFieldKeys: Set<String> = []
+    @Published private var recordHiddenFieldKeys: Set<String> = []
     // Editor draft for the permission matrix; `aiAccess` here is the single
     // source of truth at save time (the legacy `recordAIReadable` boolean is
     // only a compatibility mirror on saved records).
@@ -142,8 +196,7 @@ final class SecretBoxAppModel: ObservableObject {
     @Published var providerAPIKey = ""
     @Published var providerModel = "gpt-4o-mini"
     @Published var providerConfigured = false
-    // Server AI gateway: availability is detected from the server, the
-    // preference to use it is local (persisted, never pushed to the server).
+    // Explicit opt-in per request, reset whenever a new server is connected.
     @Published var serverAIAvailable = false
     @Published var serverAIModel: String?
     @Published var useServerAI = false {
@@ -154,7 +207,9 @@ final class SecretBoxAppModel: ObservableObject {
 
     @Published var statusMessage = "Ready"
     @Published var isWorking = false
-    @Published var isAuthenticated = true
+    @Published private(set) var isAuthenticated = false
+    @Published private(set) var isUnlocking = false
+    @Published private(set) var unlockError: String?
     @Published var settingsPresented = false
     @Published var editorPresented = false
     @Published private(set) var localRecords: [VaultRecord] = []
@@ -173,7 +228,10 @@ final class SecretBoxAppModel: ObservableObject {
         }
     }
 
-    private(set) var editingRecordID: String?
+    // A draft edits values. Keep the original field descriptors and custom
+    // tags until the draft is dismissed or the vault locks.
+    private var editingSource: VaultRecord?
+    var editingRecordID: String? { editingSource?.id }
 
     private static let serverURLKey = "SecretBox.serverURL"
     private static let serverEnabledKey = "SecretBox.serverEnabled"
@@ -187,13 +245,15 @@ final class SecretBoxAppModel: ObservableObject {
     private static let quickAccessResultLimit = 8
     private static let recentQuickAccessCapacity = 5
     private static let organizationThresholdStep = 20
+    #if DEBUG
     private let environment: [String: String]
+    private var didAutoSaveUITestPastedText = false
+    private var didPerformUITestSearch = false
+    #endif
     private let defaults: UserDefaults
     private let recordStore: RecordStoring
     private let reauthGate: any ReauthGate
-    private let api = SecretBoxAPI()
-    private var didAutoSaveUITestPastedText = false
-    private var didPerformUITestSearch = false
+    private var vault: LocalVault { LocalVault(store: recordStore, defaults: defaults) }
 
     // Xcode 26 toolchains infer an isolated deinit for @MainActor classes; when the
     // last reference is released off the main actor the runtime hops executors and
@@ -202,73 +262,196 @@ final class SecretBoxAppModel: ObservableObject {
 
     init(environment: [String: String] = ProcessInfo.processInfo.environment,
          defaults: UserDefaults = .standard,
-         recordStore: RecordStoring = KeychainRecordStore(),
-         reauthGate: any ReauthGate = BiometricReauthGate()) {
-        self.environment = environment
+         recordStore injectedStore: RecordStoring? = nil,
+         reauthGate: (any ReauthGate)? = nil,
+         connectionStore: RecordStoring? = nil,
+         apiConfiguration: @escaping () -> URLSessionConfiguration = { .ephemeral }) {
+        let recordStore: RecordStoring = injectedStore ?? KeychainRecordStore()
+        #if DEBUG
+        self.environment = recordStore is InMemoryRecordStore
+            ? environment.filter { $0.key.hasPrefix("SECRETBOX_") } : [:]
+        #endif
+        self.connectionStore = connectionStore ?? (recordStore is KeychainRecordStore
+            ? KeychainRecordStore(account: "serverConnection") as RecordStoring : InMemoryRecordStore())
+        self.apiConfiguration = apiConfiguration
         self.defaults = defaults
         self.recordStore = recordStore
-        self.reauthGate = reauthGate
+        self.reauthGate = reauthGate ?? BiometricReauthGate()
         serverURL = defaults.string(forKey: Self.serverURLKey) ?? "http://127.0.0.1:8000"
-        serverEnabled = defaults.object(forKey: Self.serverEnabledKey) as? Bool ?? false
         useServerAI = defaults.bool(forKey: Self.useServerAIKey)
         organizationIntervalDays = defaults.object(forKey: Self.organizationIntervalDaysKey) as? Double ?? 7
+        #if DEBUG
+        // Only injected disposable stores can bypass device authentication.
+        if recordStore is InMemoryRecordStore {
+            if isUITesting {
+                configureLaunchState()
+            } else {
+                openVault()
+            }
+        }
+        #endif
+    }
+
+    func unlock() async {
+        guard !isAuthenticated, !isUnlocking else { return }
+        isUnlocking = true
+        unlockError = nil
+        let attempt = sessionID
+        let granted = await reauthGate.authenticate(reason: "Unlock your SecretBox vault")
+        guard attempt == sessionID else { return }
+        isUnlocking = false
+        guard granted, !Task.isCancelled else {
+            unlockError = "Couldn’t verify your identity. Use device authentication to try again."
+            return
+        }
+        openVault()
+        if isAuthenticated { await bootstrap() }
+    }
+
+    private func openVault() {
+        do {
+            localRecords = try vault.read()
+        } catch {
+            unlockError = (error as? VaultStorageError)?.localizedDescription ?? "Could not open the vault. Try again."
+            return
+        }
         if let data = defaults.data(forKey: Self.organizationSummaryKey) {
             organizationSummary = try? JSONDecoder().decode(OrganizationRunSummary.self, from: data)
         }
         recentQuickAccessIDs = defaults.stringArray(forKey: Self.recentQuickAccessKey) ?? []
+        if defaults.bool(forKey: Self.serverEnabledKey) {
+            do {
+                guard let data = try connectionStore.loadData() else { throw SecretBoxAPIError.invalidToken }
+                let connection = try JSONDecoder().decode(ServerConnection.self, from: data)
+                serverURL = connection.origin
+                api = SecretBoxAPI(connection: connection, configuration: apiConfiguration())
+            } catch {
+                connectionMessage = "Local vault active. Reconnect your server in Settings."
+            }
+        }
+        isAuthenticated = true
+        #if os(macOS)
+        startIdleLock()
+        #endif
         syncRecordFieldsWithSelectedType()
-        loadLocalRecords()
-        configureLaunchState()
+        if !serverEnabled { showLocalRecords() }
+    }
+
+    func prepareLocalBackup() async throws -> LocalVaultBackup {
+        try await withAuthenticatedLocalVault(reason: "Create an encrypted backup of all local items") {
+            try LocalVaultBackup(records: vault.read())
+        }
+    }
+
+    func checkLocalBackup(file: Data, key: String, restore: Bool) async throws -> Int {
+        let reason = restore ? "Restore local items from this backup" : "Check this encrypted backup"
+        return try await withAuthenticatedLocalVault(reason: reason) {
+            let records = try LocalVaultBackup.open(file, recoveryKey: key)
+            if restore {
+                guard localRecords.isEmpty else { throw BackupError.notEmpty }
+                do {
+                    localRecords = try vault.restoreToEmptyVault(records)
+                } catch BackupError.unverified {
+                    lock()
+                    unlockError = BackupError.unverified.localizedDescription
+                    throw BackupError.unverified
+                }
+                searchQuery = ""
+                browserFilterID = "all"
+                selectedClusterBrowserID = nil
+                showLocalRecords()
+                statusMessage = "Local backup restored"
+            }
+            return records.count
+        }
+    }
+
+    private func withAuthenticatedLocalVault<T>(reason: String, operation: () throws -> T) async throws -> T {
+        guard isAuthenticated, !serverEnabled, !isWorking else { throw BackupError.authentication }
+        let session = sessionID
+        isWorking = true
+        defer { if sessionID == session { isWorking = false } }
+        guard await reauthGate.authenticate(reason: reason),
+              sessionID == session, isAuthenticated, !serverEnabled, !Task.isCancelled else {
+            throw BackupError.authentication
+        }
+        return try operation()
+    }
+
+    private func showLocalRecords() {
+        searchResults = quickAccessSource
+        #if os(macOS)
+        selectedSearchRecord = searchResults.first
+        #else
+        selectedSearchRecord = nil
+        #endif
+        latestSavedRecord = searchResults.first
+    }
+
+    /// Invalidate outstanding authentication and network work before clearing
+    /// any published content. Late callbacks must not repopulate a locked UI.
+    func lock() {
+        #if os(macOS)
+        idleTask?.cancel()
+        idleTask = nil
+        #endif
+        isAuthenticated = false
+        isUnlocking = false
+        unlockError = nil
+        resetSession()
+        localRecords.removeAll()
+        recentQuickAccessIDs = []
+        organizationSummary = nil
+        settingsPresented = false
+        connectionMessage = ""
+        statusMessage = "Locked"
+        PlatformClipboard.clearOwnedSecret()
+    }
+
+    private func resetSession() {
+        sessionID = UUID()
+        pendingAPI?.cancel()
+        pendingAPI = nil
+        api?.cancel()
+        api = nil
+        isWorking = false
+        menuBarFeedbackDismissTask?.cancel()
+        menuBarFeedback = nil
+        revealedSecretKeys = []
+        searchQuery = ""
+        searchResults = []
+        serverInventory = []
+        selectedSearchRecord = nil
+        latestSavedRecord = nil
+        selectedClusterBrowserID = nil
+        browserFilterID = "all"
+        editorPresented = false
+        resetEditorDraft()
+        providerAPIKey = ""
+        providerBaseURL = ""
+        providerConfigured = false
+        providerModel = "gpt-4o-mini"
+        serverAIModel = nil
+        serverAIAvailable = false
     }
 
     func bootstrap() async {
-        guard isAuthenticated else {
-            statusMessage = "Please sign in"
-            return
+        guard isAuthenticated else { return }
+        if serverEnabled {
+            let session = sessionID
+            await refreshInventory()
+            guard session == sessionID else { return }
+            await loadProviderSettings()
+        } else {
+            showLocalRecords()
+            statusMessage = isUITesting ? "UI test mode" : connectionMessage.isEmpty ? "Offline mode" : connectionMessage
+            if !isUITesting { runAutomaticOrganizationIfNeeded(trigger: .periodic) }
         }
-        if shouldSkipServerCalls {
-            searchResults = localRecords
-            selectedSearchRecord = localRecords.first
-            statusMessage = isUITesting ? "UI test mode" : "Offline mode"
-            if !isUITesting {
-                runAutomaticOrganizationIfNeeded(trigger: .periodic)
-            }
-            await performUITestAutoSaveIfNeeded()
-            await performUITestSearchIfNeeded()
-            performUITestPresentationHooksIfNeeded()
-            return
-        }
-        await loadProviderSettings()
+        #if DEBUG
         await performUITestAutoSaveIfNeeded()
         await performUITestSearchIfNeeded()
         performUITestPresentationHooksIfNeeded()
-    }
-
-    func signIn(_ username: String, _ password: String) {
-        let trimmedUsername = username.trimmingCharacters(in: .whitespacesAndNewlines)
-        let trimmedPassword = password.trimmingCharacters(in: .whitespacesAndNewlines)
-
-        guard !trimmedUsername.isEmpty, !trimmedPassword.isEmpty else {
-            statusMessage = "Enter username and password"
-            return
-        }
-
-        isAuthenticated = true
-        statusMessage = "Signed in as \(trimmedUsername)"
-        Task {
-            await bootstrap()
-        }
-    }
-
-    func setAuthenticated(_ authenticated: Bool) {
-        isAuthenticated = authenticated
-        if authenticated {
-            Task {
-                await bootstrap()
-            }
-        } else {
-            statusMessage = "Signed out"
-        }
+        #endif
     }
 
     var selectedType: CredentialType {
@@ -284,11 +467,17 @@ final class SecretBoxAppModel: ObservableObject {
     /// `saveRecord` re-checks the *draft* matrix before enforcing the lock.
     var editingRecordIsLocked: Bool {
         guard let editingRecordID else { return false }
-        return localRecords.first(where: { $0.id == editingRecordID })?.effectivePermissions.readOnly ?? false
+        let record = serverEnabled ? selectedSearchRecord : localRecords.first { $0.id == editingRecordID }
+        return record?.effectivePermissions.readOnly ?? false
+    }
+
+    var willRemovePassword: Bool {
+        editingSource?.primarySecret != nil && recordPassword.isEmpty && !recordTOTPRemoveRequested
+            && (recordExistingTOTP != nil || !recordTOTPInput.isEmpty)
     }
 
     var filteredResults: [VaultRecord] {
-        let base = searchResults.isEmpty ? (localRecords.isEmpty ? (latestSavedRecord.map { [$0] } ?? []) : localRecords) : searchResults
+        let base = searchResults
         let clusterScoped = if let selectedClusterBrowserID {
             sortRecordsWithinCluster(base.filter { ($0.clusterLabel ?? "") == selectedClusterBrowserID })
         } else {
@@ -325,7 +514,7 @@ final class SecretBoxAppModel: ObservableObject {
     }
 
     var clusterBrowserSummaries: [ClusterBrowserSummary] {
-        let source = localRecords.isEmpty ? searchResults : localRecords
+        let source = serverEnabled ? serverInventory : (localRecords.isEmpty ? searchResults : localRecords)
         let grouped = Dictionary(grouping: source) { record in
             record.clusterLabel ?? "Unorganized"
         }
@@ -374,6 +563,7 @@ final class SecretBoxAppModel: ObservableObject {
         // dedicated TOTP channel, never into the parsed fields.
         let capturedTOTP = extractPastedTOTP(from: normalized)
         let parseableText = capturedTOTP?.remainder ?? normalized
+        guard !parseableText.localizedCaseInsensitiveContains("otpauth://") else { return nil }
         if parseableText.isEmpty, let totp = capturedTOTP?.totp {
             return PastedSecretPreview(
                 templateType: "account",
@@ -390,7 +580,7 @@ final class SecretBoxAppModel: ObservableObject {
         let effectiveType = pastedTypeOverride.isEmpty ? parsed.templateType : pastedTypeOverride
         let fields = parsed.fields
         let highlights = fields
-            .filter { $0.key != "source_excerpt" }
+            .filter { !$0.isSensitive && $0.key != "source_excerpt" }
             .prefix(4)
             .map { "\($0.label): \($0.value)" }
         var previewTags = CaptureParser.previewTags(signals: parsed.signals, fields: fields, secret: parsed.primarySecret, templateType: effectiveType)
@@ -405,7 +595,7 @@ final class SecretBoxAppModel: ObservableObject {
             highlights: Array(highlights),
             hasSecret: parsed.primarySecret != nil,
             editableFields: fields
-                .filter { !$0.hidden && $0.key != "source_excerpt" && !$0.value.isEmpty }
+                .filter { !$0.isSensitive && $0.key != "source_excerpt" && !$0.value.isEmpty }
                 .map { PastedPreviewField(key: $0.key, label: $0.label, value: $0.value) },
             hasTOTP: capturedTOTP != nil
         )
@@ -420,24 +610,25 @@ final class SecretBoxAppModel: ObservableObject {
     }
 
     var suggestedFieldGroups: [(title: String, keys: [String])] {
-        let grouped = Dictionary(grouping: selectedType.fields) { $0.section }
+        let grouped = Dictionary(grouping: selectedType.fields.filter { $0.key != "username" }) { $0.section }
         return grouped.keys.sorted().map { title in
             (title, grouped[title, default: []].map(\.key))
         }
     }
 
     var editingFieldGroups: [(title: String, keys: [String])] {
+        guard isEditingRecord else { return suggestedFieldGroups }
         let signalOrderedKeys = prioritizedEditingSignalKeys.filter { key in
             let value = recordFields[key, default: ""].trimmingCharacters(in: .whitespacesAndNewlines)
-            return !value.isEmpty
+            return originalFieldKeys.contains(key) || !value.isEmpty
         }
 
         let remainingKeys = recordFields.keys
             .filter { key in
                 !prioritizedEditingSignalKeys.contains(key)
-                    && key != "username"
+                    && (key != "username" || isFieldHidden(key))
                     && key != "source_excerpt"
-                    && !(recordFields[key, default: ""].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    && (originalFieldKeys.contains(key) || !recordFields[key, default: ""].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
             .sorted()
 
@@ -473,6 +664,7 @@ final class SecretBoxAppModel: ObservableObject {
 
     func browseCluster(_ clusterID: String?) {
         selectedClusterBrowserID = clusterID
+        if serverEnabled { selectedSearchRecord = nil; selectionID = UUID(); return }
         if let clusterID {
             let scoped = filteredResults.filter { ($0.clusterLabel ?? "") == clusterID }
             selectedSearchRecord = scoped.first ?? filteredResults.first
@@ -485,13 +677,17 @@ final class SecretBoxAppModel: ObservableObject {
     }
 
     func beginCreate() {
-        editingRecordID = nil
+        guard isAuthenticated, !isWorking else { return }
         resetEditorDraft()
         editorPresented = true
     }
 
     func beginEditing(_ record: VaultRecord) {
-        editingRecordID = record.id
+        guard isAuthenticated, !isWorking else { return }
+        // A server inventory row has neither secret. Editing it would overwrite
+        // credentials and hidden fields that were never loaded.
+        guard !serverEnabled || record.primarySecret != nil || record.totp != nil else { return }
+        editingSource = record
         populateDraft(from: record)
         editorPresented = true
     }
@@ -501,6 +697,11 @@ final class SecretBoxAppModel: ObservableObject {
         // make the programmatic sheet dismissal silently no-op.
         PlatformKeyboard.resignActiveResponder()
         editorPresented = false
+        discardDraft()
+    }
+
+    func discardDraft() {
+        resetEditorDraft()
     }
 
     func syncRecordFieldsWithSelectedType() {
@@ -517,84 +718,194 @@ final class SecretBoxAppModel: ObservableObject {
         }
     }
 
-    func loadProviderSettings() async {
+    func connectServer(url: String, token: String) async {
+        guard isAuthenticated, !isWorking else { return }
+        let session = sessionID
+        isWorking = true
+        connectionMessage = "Checking server access…"
         do {
-            let settings = try await api.fetchProviderSettings(baseURL: serverURL)
-            providerConfigured = settings.configured
-            providerBaseURL = settings.baseURL ?? providerBaseURL
-            providerModel = settings.model ?? providerModel
-            statusMessage = settings.configured ? "AI provider configured" : "AI provider not configured"
+            let connection = try ServerConnection(url: url, token: token)
+            let candidate = SecretBoxAPI(connection: connection, configuration: apiConfiguration())
+            pendingAPI = candidate
+            try await candidate.verifyOwner()
+            let inventory = try await candidate.inventory()
+            guard sessionID == session else { return }
+            try Task.checkCancellation()
+            try connectionStore.save(JSONEncoder().encode(connection))
+            pendingAPI = nil
+            resetSession()
+            api = candidate
+            serverURL = connection.origin
+            defaults.set(serverURL, forKey: Self.serverURLKey)
+            defaults.set(true, forKey: Self.serverEnabledKey)
+            useServerAI = false
+            serverInventory = inventory
+            searchResults = inventory
+            connectionMessage = "Connected to \(serverURL)"
+            statusMessage = connectionMessage
+            await loadProviderSettings()
         } catch {
-            statusMessage = error.localizedDescription
+            guard sessionID == session else { return }
+            pendingAPI?.cancel()
+            pendingAPI = nil
+            isWorking = false
+            connectionMessage = error.localizedDescription
         }
-        await refreshServerAIStatus()
     }
 
-    /// Probe the server AI gateway. When the server has an AI provider
-    /// configured, the "use server AI" option becomes available in settings;
-    /// if the server later loses its configuration, the local preference
-    /// falls back off instead of silently routing AI calls at a dead gateway.
-    func refreshServerAIStatus() async {
-        guard !shouldSkipServerCalls else {
-            serverAIAvailable = providerConfigured
-            serverAIModel = providerConfigured ? providerModel : nil
+    func disconnectServer() {
+        guard isAuthenticated else { return }
+        do {
+            try connectionStore.clear()
+        } catch {
+            connectionMessage = "Could not remove the saved connection. Check Keychain access."
             return
         }
+        resetSession()
+        defaults.set(false, forKey: Self.serverEnabledKey)
+        useServerAI = false
+        showLocalRecords()
+        connectionMessage = ""
+        statusMessage = "Local-only mode"
+    }
+
+    private func refreshInventory() async {
+        guard let api else { return }
+        let session = sessionID
+        let search = searchID
         do {
-            let status = try await api.fetchAIStatus(baseURL: serverURL)
+            let items = try await api.inventory()
+            guard session == sessionID, search == searchID else { return }
+            serverInventory = items
+            if searchQuery.isEmpty { searchResults = items }
+            connectionMessage = "Connected to \(serverURL)"
+            statusMessage = connectionMessage
+        } catch {
+            guard session == sessionID, search == searchID else { return }
+            serverInventory = []
+            connectionMessage = error.localizedDescription
+            statusMessage = connectionMessage
+        }
+    }
+
+    /// The inventory excludes passwords, hidden values and TOTP seeds. Load
+    /// protected fields only after the user chooses an item.
+    func selectRecord(_ record: VaultRecord) async {
+        guard isAuthenticated else { return }
+        guard let api else { selectedSearchRecord = record; return }
+        let session = sessionID
+        latestSavedRecord = nil
+        revealedSecretKeys = []
+        let selection = UUID()
+        selectionID = selection
+        do {
+            let item = try await api.record(id: record.id)
+            guard sessionID == session, selectionID == selection, item.id == record.id else { return }
+            selectedSearchRecord = item
+        } catch {
+            guard sessionID == session, selectionID == selection else { return }
+            selectedSearchRecord = nil
+            statusMessage = error.localizedDescription
+        }
+    }
+
+    private func publishServerRecord(_ record: VaultRecord) {
+        concealSecrets(ofRecord: record.id)
+        selectionID = UUID()
+        searchID = UUID()
+        latestSavedRecord = record
+        selectedSearchRecord = record
+        serverInventory.removeAll { $0.id == record.id }
+        // A write returns the complete owner view. Keep list entries as
+        // restricted as GET /api/records, including just after a save.
+        var metadata = record
+        metadata.primarySecret = nil
+        metadata.totp = nil
+        metadata.fields.removeAll { $0.isSensitive || $0.key == "source_excerpt" }
+        serverInventory.insert(metadata, at: 0)
+        searchQuery = ""
+        searchResults = serverInventory
+    }
+
+    func loadProviderSettings() async {
+        guard let api else { return }
+        let session = sessionID
+        do {
+            let settings = try await api.fetchProviderSettings()
+            guard sessionID == session else { return }
+            providerConfigured = settings.configured
+            providerBaseURL = settings.baseURL ?? ""
+            providerModel = settings.model ?? "gpt-4o-mini"
+            await refreshServerAIStatus()
+        } catch {
+            guard sessionID == session else { return }
+            statusMessage = error.localizedDescription
+            connectionMessage = statusMessage
+        }
+    }
+
+    func refreshServerAIStatus() async {
+        guard let api else { return }
+        let session = sessionID
+        do {
+            let status = try await api.fetchAIStatus()
+            guard sessionID == session else { return }
             serverAIAvailable = status.enabled
             serverAIModel = status.enabled ? status.model : nil
-            if useServerAI && !status.enabled {
-                useServerAI = false
-                statusMessage = "Server AI is no longer configured"
-            }
+            if useServerAI && !status.enabled { useServerAI = false }
         } catch {
+            guard sessionID == session else { return }
             serverAIAvailable = false
             serverAIModel = nil
+            connectionMessage = error.localizedDescription
         }
     }
 
     func saveProviderSettings() async {
-        if shouldSkipServerCalls {
-            providerConfigured = true
-            providerAPIKey = ""
-            statusMessage = "Provider settings saved"
-            return
-        }
+        guard let api, !isWorking else { return }
+        let session = sessionID
         isWorking = true
-        defer { isWorking = false }
-
-        // With the server AI gateway selected the provider lives entirely on
-        // the server (managed via the dashboard); pushing the local fields
-        // would overwrite that configuration with whatever happens to be in
-        // the form.
-        if useServerAI {
-            await refreshServerAIStatus()
-            statusMessage = "Using server AI\(serverAIModel.map { " (\($0))" } ?? "")"
-            return
-        }
-
+        defer { if session == sessionID { isWorking = false } }
         do {
             let payload = ProviderSettingsPayload(baseURL: providerBaseURL, apiKey: providerAPIKey, model: providerModel)
-            let settings = try await api.saveProviderSettings(baseURL: serverURL, payload: payload)
+            let settings = try await api.saveProviderSettings(payload: payload)
+            guard session == sessionID else { return }
+            useServerAI = false
             providerConfigured = settings.configured
             providerAPIKey = ""
+            connectionMessage = "Provider settings saved"
             await refreshServerAIStatus()
-            statusMessage = "Provider settings saved"
         } catch {
-            statusMessage = error.localizedDescription
+            guard session == sessionID else { return }
+            connectionMessage = error.localizedDescription
         }
     }
 
-    func saveRecord() async {
-        guard !recordPassword.isEmpty else {
-            statusMessage = "Password is required"
-            return
+    func removeServerProvider() async {
+        guard let api, !isWorking else { return }
+        isWorking = true
+        let session = sessionID
+        defer { if session == sessionID { isWorking = false } }
+        do {
+            try await api.removeProvider()
+            guard sessionID == session else { return }
+            useServerAI = false
+            providerConfigured = false
+            providerBaseURL = ""
+            providerAPIKey = ""
+            providerModel = "gpt-4o-mini"
+            serverAIAvailable = false
+            serverAIModel = nil
+            connectionMessage = "Provider removed. Revoke the key at the provider too."
+        } catch {
+            guard sessionID == session else { return }
+            connectionMessage = error.localizedDescription
         }
-        if let editingRecordID,
-           let existing = localRecords.first(where: { $0.id == editingRecordID }),
-           existing.effectivePermissions.readOnly,
-           recordPermissions.readOnly {
+    }
+
+    func saveRecord(manualTemplate: String? = nil) async {
+        guard isAuthenticated, !isWorking else { return }
+        if editingRecordIsLocked && recordPermissions.readOnly {
             statusMessage = "Record is locked read-only"
             return
         }
@@ -618,211 +929,161 @@ final class SecretBoxAppModel: ObservableObject {
             }
         }
 
-        let draftClassification = classifyEditorDraft()
-
-        let payload = VaultItemCreateRequest(
-            itemType: draftClassification.itemType,
-            templateType: draftClassification.templateType,
-            name: recordTitle.isEmpty ? draftClassification.defaultName : recordTitle,
-            pastedText: pastedText,
-            primarySecret: recordPassword,
-            notes: recordNote,
-            tags: draftClassification.tags,
+        guard !recordPassword.isEmpty || resolvedTOTP != nil else {
+            statusMessage = "Enter a password or a verification key"
+            return
+        }
+        let draft = classifyEditorDraft()
+        let type = manualTemplate ?? draft.templateType
+        let title = recordTitle.isEmpty ? draft.defaultName : recordTitle
+        let customTags = editingSource?.tags.filter { $0 != editingSource?.templateType && $0 != type } ?? []
+        let record = VaultRecord(
+            id: editingRecordID ?? UUID().uuidString,
+            itemType: manualTemplate == nil ? draft.itemType : selectedType.itemType,
+            templateType: type,
+            clusterID: draft.clusterDecision.clusterID.rawValue,
+            clusterConfidence: draft.clusterDecision.confidence,
+            signals: draft.signals,
+            clusterLabel: suggestedClusterLabel(for: draft.clusterDecision, signals: draft.signals, templateType: type),
+            lastOrganizedAt: editingSource?.lastOrganizedAt,
+            name: title,
+            subtitle: recordUsername.isEmpty ? nil : recordUsername,
+            notes: recordNote.isEmpty && !isEditingRecord ? draft.defaultNotes : recordNote,
+            tags: [type] + customTags,
             fields: makeVaultFields(),
+            primarySecret: recordPassword.isEmpty ? nil : recordPassword,
+            matchReason: nil,
+            aiReadable: recordPermissions.allowsClipboardTools,
             totp: resolvedTOTP,
-            removeTOTP: removesTOTP ? true : nil,
             permissions: recordPermissions
         )
-
-        if shouldSkipServerCalls {
-            let record = VaultRecord(
-                id: editingRecordID ?? UUID().uuidString,
-                itemType: payload.itemType,
-                templateType: payload.templateType,
-                clusterID: draftClassification.clusterDecision.clusterID.rawValue,
-                clusterConfidence: draftClassification.clusterDecision.confidence,
-                signals: draftClassification.signals,
-                clusterLabel: suggestedClusterLabel(for: draftClassification.clusterDecision, signals: draftClassification.signals, templateType: payload.templateType ?? draftClassification.templateType),
-                name: payload.name,
-                subtitle: recordUsername.isEmpty ? nil : recordUsername,
-                notes: recordNote.isEmpty ? draftClassification.defaultNotes : recordNote,
-                tags: payload.tags + ["local"],
-                fields: payload.fields,
-                primarySecret: recordPassword,
-                matchReason: isEditingRecord ? "updated locally for testing" : "saved locally for testing",
-                aiReadable: recordPermissions.aiAccess == .metadataAndTools,
-                totp: resolvedTOTP,
-                permissions: recordPermissions
-            )
-            upsertLocalRecord(record)
-            runAutomaticOrganizationIfNeeded(trigger: .threshold)
-            selectedTypeID = draftClassification.templateType
-            editingSignals = draftClassification.signals
-            editingClusterID = draftClassification.clusterDecision.clusterID.rawValue
-            editingClusterConfidence = draftClassification.clusterDecision.confidence
-            statusMessage = isEditingRecord ? "Updated \(record.description)" : "Saved \(record.description)"
-            editingRecordID = nil
-            editingSignals = []
-            editingClusterID = nil
-            editingClusterConfidence = nil
-            dismissEditor()
-            return
-        }
-
-        isWorking = true
-        defer { isWorking = false }
-
-        do {
-            let record: VaultRecord
-            if let editingRecordID {
-                record = try await api.updateRecord(baseURL: serverURL, recordID: editingRecordID, payload: payload)
-            } else {
-                record = try await api.saveRecord(baseURL: serverURL, payload: payload)
-            }
-            upsertLocalRecord(record)
-            selectedTypeID = record.templateType ?? draftClassification.templateType
-            statusMessage = isEditingRecord ? "Updated \(record.description)" : "Saved \(record.description)"
-            self.editingRecordID = nil
-            editingSignals = []
-            editingClusterID = nil
-            editingClusterConfidence = nil
-            dismissEditor()
-        } catch {
-            statusMessage = error.localizedDescription
-        }
+        let action = isEditingRecord ? "Updated" : "Saved"
+        guard let saved = await save(record, replacing: editingRecordID, removeTOTP: removesTOTP) else { return }
+        statusMessage = "\(action) \(saved.name)"
+        dismissEditor()
     }
 
-    func pasteClipboardAndSave() async {
-        let clipboard = PlatformClipboard.string ?? ""
-        guard !clipboard.isEmpty else {
-            statusMessage = "Clipboard is empty"
-            return
+    /// The same structured capture is used in both vaults. Never send a raw
+    /// paste or an otpauth URI in addition to the dedicated secret fields.
+    private func save(_ draft: VaultRecord, replacing id: String? = nil, removeTOTP: Bool = false) async -> VaultRecord? {
+        guard isAuthenticated, !isWorking else { return nil }
+        let values = [draft.name, draft.notes, draft.primarySecret ?? ""] + draft.fields.map(\.value)
+        guard !values.contains(where: { $0.localizedCaseInsensitiveContains("otpauth://") }) else {
+            statusMessage = "Put the otpauth:// link in Two-step verification."
+            return nil
         }
-        recordPassword = clipboard
-        pastedText = clipboard
-        await saveRecord()
+        if let seed = draft.totp?.secret, !seed.isEmpty,
+           values.contains(where: { $0.localizedCaseInsensitiveContains(seed) }) {
+            statusMessage = "Keep the setup key in Two-step verification only."
+            return nil
+        }
+        if draft.fields.contains(where: { field in
+            (field.valueType == "url" || ["url", "uri", "endpoint"].contains(field.key))
+                && CaptureExtraction.scrub(field.value) != field.value
+        }) {
+            statusMessage = "Remove embedded credentials from URL fields or use Quick Capture."
+            return nil
+        }
+        guard let api else {
+            var record = draft
+            if !record.tags.contains("local") { record.tags.append("local") }
+            guard upsertLocalRecord(record) else { return nil }
+            runAutomaticOrganizationIfNeeded(trigger: .threshold)
+            return record
+        }
+        let session = sessionID
+        isWorking = true
+        defer { if session == sessionID { isWorking = false } }
+        var payload = VaultItemCreateRequest(
+            itemType: draft.itemType, templateType: draft.templateType, name: draft.name,
+            pastedText: "", primarySecret: draft.primarySecret, notes: draft.notes, tags: draft.tags,
+            fields: draft.fields, totp: draft.totp, removeTOTP: removeTOTP ? true : nil,
+            permissions: draft.permissions, allowAI: useServerAI
+        )
+        do {
+            let record: VaultRecord
+            if let id {
+                if willRemovePassword && draft.primarySecret == nil && draft.totp != nil {
+                    payload.removePrimarySecret = true
+                }
+                record = try await api.updateRecord(recordID: id, payload: payload)
+                if payload.removePrimarySecret == true && record.primarySecret != nil {
+                    throw SecretBoxAPIError.invalidResponse
+                }
+            } else {
+                record = try await api.saveRecord(payload: payload)
+            }
+            guard sessionID == session else { return nil }
+            publishServerRecord(record)
+            return record
+        } catch {
+            guard sessionID == session else { return nil }
+            statusMessage = error.localizedDescription
+            return nil
+        }
     }
 
     func saveFromPastedText() async {
+        guard isAuthenticated, !isWorking, !isEditingRecord else { return }
         let normalized = normalizeUnstructuredInput(pastedText)
         guard !normalized.isEmpty else {
             statusMessage = "Paste content first"
             return
         }
-
-        // Pull a Key URI out of the paste before template parsing so the seed
-        // rides the dedicated `totp` channel instead of leaking into fields.
         let capturedTOTP = extractPastedTOTP(from: normalized)
         let parseableText = capturedTOTP?.remainder ?? normalized
-
-        if shouldSkipServerCalls {
-            if parseableText.isEmpty, let totp = capturedTOTP?.totp {
-                // URI-only paste: a bare authenticator entry carrying the seed.
-                let name = totp.issuer ?? totp.account ?? "Authenticator"
-                let record = VaultRecord(
-                    id: UUID().uuidString,
-                    itemType: "login",
-                    templateType: "account",
-                    clusterID: CredentialClusterID.humanAccountLogin.rawValue,
-                    clusterConfidence: 1,
-                    signals: [],
-                    clusterLabel: nil,
-                    name: name,
-                    subtitle: totp.account,
-                    notes: "Captured from an otpauth:// URI",
-                    tags: ["account", "local"],
-                    fields: [],
-                    primarySecret: nil,
-                    matchReason: "saved locally from pasted TOTP URI",
-                    aiReadable: recordPermissions.aiAccess == .metadataAndTools,
-                    totp: totp,
-                    permissions: recordPermissions
-                )
-                upsertLocalRecord(record)
-                runAutomaticOrganizationIfNeeded(trigger: .threshold)
-                statusMessage = "Saved authenticator item"
-                showMenuBarFeedback("Saved · \(record.name)")
-                resetPastedCaptureState()
-                dismissEditor()
+        guard !parseableText.localizedCaseInsensitiveContains("otpauth://") else {
+            statusMessage = "Paste one valid otpauth:// URI at a time"
+            return
+        }
+        let record: VaultRecord
+        let title = pastedTitleOverride.trimmingCharacters(in: .whitespacesAndNewlines)
+        let notes = pastedNoteOverride.trimmingCharacters(in: .whitespacesAndNewlines)
+        if parseableText.isEmpty, let totp = capturedTOTP?.totp {
+            record = VaultRecord(
+                id: UUID().uuidString, itemType: "login", templateType: "account",
+                clusterID: CredentialClusterID.humanAccountLogin.rawValue, clusterConfidence: 1,
+                signals: [], name: title.isEmpty ? (totp.issuer ?? totp.account ?? "Authenticator") : title,
+                subtitle: totp.account, notes: notes, tags: ["account"], fields: [],
+                primarySecret: nil, matchReason: nil, aiReadable: recordPermissions.allowsClipboardTools,
+                totp: totp, permissions: recordPermissions
+            )
+        } else {
+            let parsed = parseLocalPastedSecret(parseableText)
+            guard parsed.primarySecret != nil || capturedTOTP != nil else {
+                statusMessage = "No password or setup key detected. Use a password= label or enter the item manually."
                 return
             }
-
-            let parsed = parseLocalPastedSecret(parseableText)
-            let effectiveType = pastedTypeOverride.isEmpty ? parsed.templateType : pastedTypeOverride
-            let effectiveTitle = pastedTitleOverride.trimmingCharacters(in: .whitespacesAndNewlines)
-            let effectiveNote = pastedNoteOverride.trimmingCharacters(in: .whitespacesAndNewlines)
-            let effectiveFields = parsed.fields
-            let record = VaultRecord(
+            let type = pastedTypeOverride.isEmpty ? parsed.templateType : pastedTypeOverride
+            record = VaultRecord(
                 id: UUID().uuidString,
-                itemType: effectiveType == "account" ? "login" : "secret",
-                templateType: effectiveType,
+                itemType: type == "account" ? "login" : "secret",
+                templateType: type,
                 clusterID: parsed.clusterDecision.clusterID.rawValue,
                 clusterConfidence: parsed.clusterDecision.confidence,
                 signals: parsed.signals,
-                clusterLabel: suggestedClusterLabel(for: parsed.clusterDecision, signals: parsed.signals, templateType: effectiveType),
-                name: effectiveTitle.isEmpty ? parsed.name : effectiveTitle,
+                clusterLabel: suggestedClusterLabel(for: parsed.clusterDecision, signals: parsed.signals, templateType: type),
+                name: title.isEmpty ? parsed.name : title,
                 subtitle: nil,
-                notes: effectiveNote.isEmpty ? parsed.notes : effectiveNote,
-                tags: Array(Set(parsed.tags + [effectiveType])),
-                fields: effectiveFields,
+                notes: notes.isEmpty ? parsed.notes : notes,
+                tags: Array(Set(parsed.tags + [type])).sorted(),
+                fields: parsed.fields,
                 primarySecret: parsed.primarySecret,
-                matchReason: "saved locally from pasted text",
-                aiReadable: recordPermissions.aiAccess == .metadataAndTools,
+                matchReason: nil,
+                aiReadable: recordPermissions.allowsClipboardTools,
                 totp: capturedTOTP?.totp,
                 permissions: recordPermissions
             )
-            upsertLocalRecord(record)
-            runAutomaticOrganizationIfNeeded(trigger: .threshold)
-            statusMessage = "Saved captured item"
-            showMenuBarFeedback("Saved · \(record.name)")
-            resetPastedCaptureState()
-            dismissEditor()
-            return
         }
-
-        isWorking = true
-        defer { isWorking = false }
-
-        do {
-            let parsed = parseLocalPastedSecret(parseableText)
-            let effectiveType = pastedTypeOverride.isEmpty ? parsed.templateType : pastedTypeOverride
-            let effectiveTitle = pastedTitleOverride.trimmingCharacters(in: .whitespacesAndNewlines)
-            let effectiveNote = pastedNoteOverride.trimmingCharacters(in: .whitespacesAndNewlines)
-            let structured = !parseableText.isEmpty
-            let record = try await api.saveRecord(
-                baseURL: serverURL,
-                payload: VaultItemCreateRequest(
-                    itemType: structured ? parsed.itemType : "secret",
-                    templateType: structured ? effectiveType : nil,
-                    name: structured ? (effectiveTitle.isEmpty ? parsed.name : effectiveTitle) : "",
-                    // The capture engine has already read the paste. Do not
-                    // send raw pasted_text a second time; only the TOTP-only
-                    // compatibility path still needs the URI routed server-side.
-                    pastedText: structured ? "" : normalized,
-                    primarySecret: structured ? parsed.primarySecret : nil,
-                    notes: structured ? (effectiveNote.isEmpty ? parsed.notes : effectiveNote) : "",
-                    tags: structured ? [effectiveType] : [],
-                    fields: structured ? parsed.fields : [],
-                    totp: capturedTOTP?.totp,
-                    permissions: recordPermissions.aiAccess == .none ? nil : recordPermissions
-                )
-            )
-            upsertLocalRecord(record)
-            selectedTypeID = record.templateType ?? selectedTypeID
-            statusMessage = "Saved \(record.title)"
-            showMenuBarFeedback("Saved · \(record.title)")
-            resetPastedCaptureState()
-            recordPassword = ""
-            dismissEditor()
-        } catch {
-            statusMessage = error.localizedDescription
-        }
+        guard let saved = await save(record) else { return }
+        statusMessage = parseableText.isEmpty ? "Saved authenticator item" : "Saved captured item"
+        showMenuBarFeedback("Saved · \(saved.name)")
+        dismissEditor()
     }
 
     /// Extracts an `otpauth://totp/...` Key URI from pasted text, returning
     /// the parsed seed plus the text with the URI removed. Returns nil when
-    /// no parseable URI is present (a malformed URI stays in the text and is
-    /// handled as ordinary content).
+    /// no parseable URI is present. Callers reject any remaining URI.
     private func extractPastedTOTP(from text: String) -> (totp: TOTPSecret, remainder: String)? {
         guard let prefixRange = text.range(of: "otpauth://", options: .caseInsensitive) else { return nil }
         let afterPrefix = text[prefixRange.upperBound...]
@@ -835,110 +1096,127 @@ final class SecretBoxAppModel: ObservableObject {
         return (secret, remainder)
     }
 
-    private func resetPastedCaptureState() {
-        pastedText = ""
-        pastedTypeOverride = ""
-        pastedTitleOverride = ""
-        pastedNoteOverride = ""
-        pastedFieldOverrides = [:]
-    }
-
     func searchPasswords() async {
-        guard !searchQuery.isEmpty else {
-            statusMessage = "Enter a query"
+        guard isAuthenticated else { return }
+        // Preserve the original bytes for local equality and server fingerprints.
+        let query = searchQuery
+        let search = UUID()
+        searchID = search
+        selectionID = UUID()
+        selectedSearchRecord = nil
+        revealedSecretKeys = []
+        searchResults = []
+        guard let api else {
+            let source = quickAccessSource
+            searchResults = query.isEmpty ? source : rankedLocalResults(for: query, source: source)
+            #if os(macOS)
+            selectedSearchRecord = searchResults.first
+            #else
+            if !query.isEmpty { selectedSearchRecord = searchResults.first }
+            #endif
+            statusMessage = "Found \(searchResults.count) result(s)"
             return
         }
-
-        if shouldSkipServerCalls {
-            // The demo records are UI-test and snapshot fixtures. A real user
-            // with an empty vault gets an empty result, never a fake "Prod S3
-            // Bucket" whose placeholder secret could be copied by mistake.
-            let source = localRecords.isEmpty && isUITesting ? seededRecords : localRecords
-            let results = rankedLocalResults(for: searchQuery, source: source)
-            searchResults = results
-            selectedSearchRecord = results.first
-            statusMessage = "Found \(results.count) result(s)"
+        latestSavedRecord = nil
+        if query.isEmpty {
+            await refreshInventory()
             return
         }
-
-        isWorking = true
-        defer { isWorking = false }
-
+        let session = sessionID
         do {
             let response = try await api.search(
-                baseURL: serverURL,
-                payload: PasswordSearchRequest(query: searchQuery, limit: 6)
+                payload: PasswordSearchRequest(query: query, limit: 20, allowAI: useServerAI)
             )
+            guard session == sessionID, search == searchID else { return }
             searchResults = response.results
-            selectedSearchRecord = response.results.first
-            statusMessage = "Found \(response.results.count) result(s)"
+            statusMessage = "Found \(searchResults.count) result(s)"
         } catch {
+            guard session == sessionID, search == searchID else { return }
+            statusMessage = error.localizedDescription
+        }
+    }
+
+    func deleteConfirmedRecord(id: String) async {
+        guard isAuthenticated, !isWorking else { return }
+        let knownRecords = serverEnabled ? serverInventory : localRecords
+        let selected = selectedSearchRecord?.id == id ? selectedSearchRecord : nil
+        guard let target = selected ?? knownRecords.first(where: { $0.id == id }) else { return }
+        guard !target.effectivePermissions.readOnly else {
+            statusMessage = "Record is locked read-only"
+            return
+        }
+        guard await requestSecretUse(for: target, action: "delete this item") else { return }
+        guard let api else { deleteRecord(id: id); return }
+        let session = sessionID
+        isWorking = true
+        defer { if sessionID == session { isWorking = false } }
+        do {
+            try await api.deleteRecord(id: id)
+            guard sessionID == session else { return }
+            selectionID = UUID()
+            searchID = UUID()
+            serverInventory.removeAll { $0.id == id }
+            finishDeletion(id: id)
+            statusMessage = "Moved to Trash. Restore it in the server dashboard."
+        } catch {
+            guard sessionID == session else { return }
             statusMessage = error.localizedDescription
         }
     }
 
     func deleteRecord(id: String) {
-        if let record = localRecords.first(where: { $0.id == id }), record.effectivePermissions.readOnly {
-            statusMessage = "Record is locked read-only"
-            return
-        }
-        guard let index = localRecords.firstIndex(where: { $0.id == id }) else {
-            searchResults.removeAll { $0.id == id }
-            if selectedSearchRecord?.id == id {
-                selectedSearchRecord = nil
+        guard isAuthenticated, !serverEnabled else { return }
+        if let record = localRecords.first(where: { $0.id == id }) {
+            guard !record.effectivePermissions.readOnly else {
+                statusMessage = "Record is locked read-only"
+                return
             }
-            return
+            guard persist(localRecords.filter { $0.id != id }) else { return }
+            statusMessage = "Deleted \(record.name)"
         }
-
-        let name = localRecords[index].name
-        localRecords.remove(at: index)
-        concealSecrets(ofRecord: id)
-        persistLocalRecords()
-        searchResults.removeAll { $0.id == id }
-        if selectedSearchRecord?.id == id {
-            selectedSearchRecord = searchResults.first ?? localRecords.first
-        }
-        if latestSavedRecord?.id == id {
-            latestSavedRecord = localRecords.first
-        }
-        if editingRecordID == id {
-            dismissEditor()
-        }
-        statusMessage = "Deleted \(name)"
+        finishDeletion(id: id)
     }
 
-    /// Set the AI agent access level for a record (MCP). Persists immediately.
-    func setAIAccess(id: String, level: AIAccessLevel) {
-        guard let index = localRecords.firstIndex(where: { $0.id == id }) else { return }
-        var permissions = localRecords[index].effectivePermissions
-        permissions.aiAccess = level
-        localRecords[index].permissions = permissions
-        // Legacy boolean mirror for pre-matrix MCP builds, fail-closed: those
-        // builds read `true` as full tool access, so it may only be set for
-        // the level that actually grants it — never for metadata-only.
-        localRecords[index].aiReadable = level == .metadataAndTools
-        persistLocalRecords()
-
-        if let updated = localRecords.first(where: { $0.id == id }) {
-            if let resultIndex = searchResults.firstIndex(where: { $0.id == id }) {
-                searchResults[resultIndex] = updated
-            }
-            if selectedSearchRecord?.id == id {
-                selectedSearchRecord = updated
-            }
-            if latestSavedRecord?.id == id {
-                latestSavedRecord = updated
-            }
+    private func finishDeletion(id: String) {
+        concealSecrets(ofRecord: id)
+        searchResults.removeAll { $0.id == id }
+        if selectedSearchRecord?.id == id {
+            #if os(macOS)
+            selectedSearchRecord = serverEnabled ? nil : filteredResults.first
+            #else
+            selectedSearchRecord = nil
+            #endif
         }
-        let name = localRecords.first(where: { $0.id == id })?.name ?? id
+        if latestSavedRecord?.id == id { latestSavedRecord = serverEnabled ? nil : localRecords.first }
+        if editingRecordID == id { dismissEditor() }
+    }
+
+    /// A reference is only useful once the saved, local record is visible to MCP.
+    @discardableResult
+    func setAIAccess(id: String, level: AIAccessLevel) -> Bool {
+        guard isAuthenticated, !serverEnabled,
+              let index = localRecords.firstIndex(where: { $0.id == id }) else { return false }
+        var next = localRecords
+        var permissions = next[index].effectivePermissions
+        permissions.aiAccess = level
+        next[index].permissions = permissions
+        next[index].aiReadable = permissions.allowsClipboardTools
+        guard persist(next) else { return false }
+        let updated = next[index]
+        if let resultIndex = searchResults.firstIndex(where: { $0.id == id }) {
+            searchResults[resultIndex] = updated
+        }
+        if selectedSearchRecord?.id == id { selectedSearchRecord = updated }
+        if latestSavedRecord?.id == id { latestSavedRecord = updated }
         switch level {
         case .none:
-            statusMessage = "AI access disabled for \(name)"
+            statusMessage = "AI access disabled for \(updated.name)"
         case .metadata:
-            statusMessage = "AI metadata access enabled for \(name)"
+            statusMessage = "AI metadata access enabled for \(updated.name)"
         case .metadataAndTools:
-            statusMessage = "AI access enabled for \(name)"
+            statusMessage = "AI access enabled for \(updated.name)"
         }
+        return true
     }
 
     /// Legacy boolean entry point — "allowed" maps onto the leveled model as
@@ -949,15 +1227,21 @@ final class SecretBoxAppModel: ObservableObject {
 
     /// Copies a password. It leaves the clipboard again on its own
     /// (`PlatformClipboard.secretClearDelay`).
-    func copyPassword(_ password: String) {
-        PlatformClipboard.copySecret(password)
-        statusMessage = "Password copied"
+    @discardableResult
+    func copyPassword(_ password: String) -> Bool {
+        guard isAuthenticated else { return false }
+        let copied = PlatformClipboard.copySecret(password)
+        statusMessage = copied ? "Password copied" : "Couldn’t write to the clipboard."
+        return copied
     }
 
     /// Copies a verification code, with the same self-clearing clipboard write.
-    func copyTOTPCode(_ code: String) {
-        PlatformClipboard.copySecret(code)
-        statusMessage = "Verification code copied"
+    @discardableResult
+    func copyTOTPCode(_ code: String) -> Bool {
+        guard isAuthenticated else { return false }
+        let copied = PlatformClipboard.copySecret(code)
+        statusMessage = copied ? "Verification code copied" : "Couldn’t write to the clipboard."
+        return copied
     }
 
     /// Re-prompt gate for records carrying the requireReauth permission
@@ -965,8 +1249,11 @@ final class SecretBoxAppModel: ObservableObject {
     /// authentication failed or no biometrics/passcode are enrolled — callers
     /// must abort the secret operation, never fall through.
     func requestSecretUse(for record: VaultRecord, action: String) async -> Bool {
+        guard isAuthenticated else { return false }
         guard record.effectivePermissions.requireReauth else { return true }
+        let session = sessionID
         let granted = await reauthGate.authenticate(reason: "Authenticate to \(action)")
+        guard isAuthenticated, sessionID == session, !Task.isCancelled else { return false }
         if !granted {
             statusMessage = "Authentication required to \(action)"
         }
@@ -975,11 +1262,12 @@ final class SecretBoxAppModel: ObservableObject {
 
     /// Copies the redacted `<secretbox-credential>` reference for a record so
     /// the user can paste it into an AI agent chat in place of the plaintext.
-    /// Callers must gate on `aiReadable` — a reference for a record the agent
-    /// cannot see would be unresolvable.
     func copyAIReference(for record: VaultRecord) {
-        PlatformClipboard.copy(record.aiAgentReference)
-        statusMessage = "AI reference copied for \(record.name)"
+        guard isAuthenticated, !serverEnabled,
+              let current = localRecords.first(where: { $0.id == record.id }),
+              current.effectivePermissions.aiAccess != .none else { return }
+        PlatformClipboard.copy(current.aiAgentReference)
+        statusMessage = "AI reference copied for \(current.name)"
     }
 
     // MARK: - Reveal on demand (detail pane)
@@ -1053,7 +1341,11 @@ final class SecretBoxAppModel: ObservableObject {
     /// Same source as the main-window local search: the user's records. The
     /// demo seeds appear only in UI tests, and only when the vault is empty.
     private var quickAccessSource: [VaultRecord] {
-        localRecords.isEmpty && isUITesting ? seededRecords : localRecords
+        guard isAuthenticated, !serverEnabled else { return [] }
+        #if DEBUG
+        if localRecords.isEmpty && isUITesting { return seededRecords }
+        #endif
+        return localRecords
     }
 
     /// Remembers a quick-access use, most recent first and capped. Ids only —
@@ -1084,22 +1376,33 @@ final class SecretBoxAppModel: ObservableObject {
             return
         }
         guard await requestSecretUse(for: record, action: "copy the password") else { return }
-        copyPassword(password)
+        guard copyPassword(password) else {
+            showMenuBarFeedback(statusMessage)
+            return
+        }
         noteQuickAccess(record.id)
         showMenuBarFeedback("Password copied · \(record.title)")
     }
 
+    /// Verification may take longer than a TOTP period. Generate only after
+    /// authentication, never copy a stale displayed code or a placeholder.
+    @discardableResult
+    func copyVerificationCode(for record: VaultRecord) async -> Bool {
+        guard let totp = record.totp else { return false }
+        guard await requestSecretUse(for: record, action: "copy the verification code") else { return false }
+        guard let code = TOTPEngine.code(for: totp, at: .now) else {
+            statusMessage = "Cannot generate a verification code. Check the setup key."
+            return false
+        }
+        return copyTOTPCode(code)
+    }
+
     func quickAccessCopyTOTP(for record: VaultRecord) async {
-        guard let totp = record.totp else {
+        guard record.totp != nil else {
             showMenuBarFeedback("No verification code · \(record.title)")
             return
         }
-        guard await requestSecretUse(for: record, action: "copy the verification code") else { return }
-        guard let code = TOTPEngine.code(for: totp, at: Date()) else {
-            showMenuBarFeedback("Cannot generate code · \(record.title)")
-            return
-        }
-        copyTOTPCode(code)
+        guard await copyVerificationCode(for: record) else { return }
         noteQuickAccess(record.id)
         showMenuBarFeedback("Verification code copied · \(record.title)")
     }
@@ -1107,7 +1410,7 @@ final class SecretBoxAppModel: ObservableObject {
     /// The reference is only offered for records the agent can actually see;
     /// for `aiAccess == .none` it would be unresolvable, so the call is a no-op.
     func quickAccessCopyAIReference(for record: VaultRecord) {
-        guard record.effectivePermissions.aiAccess != .none else { return }
+        guard isAuthenticated, !serverEnabled, record.effectivePermissions.aiAccess != .none else { return }
         copyAIReference(for: record)
         noteQuickAccess(record.id)
         showMenuBarFeedback("AI reference copied · \(record.title)")
@@ -1115,6 +1418,10 @@ final class SecretBoxAppModel: ObservableObject {
 
     func updateField(_ key: String, value: String) {
         recordFields[key] = value
+    }
+
+    func concealField(_ key: String) {
+        recordHiddenFieldKeys.insert(key)
     }
 
     func isFieldHidden(_ key: String) -> Bool {
@@ -1130,6 +1437,8 @@ final class SecretBoxAppModel: ObservableObject {
     }
 
     func openSearchFromMenuBar() {
+        guard isAuthenticated, !serverEnabled else { return }
+        searchQuery = ""
         browserFilterID = "all"
         selectedClusterBrowserID = nil
         if let latestSavedRecord {
@@ -1148,6 +1457,8 @@ final class SecretBoxAppModel: ObservableObject {
     /// Focuses one specific record in the main window (menu bar ⌘↩ / row
     /// action). Mirrors `openSearchFromMenuBar` but for an explicit target.
     func revealRecordInDashboard(_ record: VaultRecord) {
+        guard isAuthenticated, !serverEnabled else { return }
+        searchQuery = ""
         browserFilterID = "all"
         selectedClusterBrowserID = nil
         if localRecords.contains(where: { $0.id == record.id }) {
@@ -1157,18 +1468,22 @@ final class SecretBoxAppModel: ObservableObject {
         searchFocusToken += 1
     }
 
+    var reviewFrequency: String {
+        let days = Int(organizationIntervalDays)
+        return days == 1 ? "daily" : "every \(days) days"
+    }
+
     var organizationSummaryText: String {
-        guard let organizationSummary else {
-            return "Initial template classification runs on save. Custom items are reclustered after 20 unmatched captures and every \(Int(organizationIntervalDays)) day(s)."
+        guard let summary = organizationSummary else {
+            return "SecretBox classifies new items on save and reviews custom items after 20 unmatched captures or at the interval above."
         }
-        return "Last run: \(organizationSummary.processedRecords) items, \(organizationSummary.customRecords) custom, \(organizationSummary.generatedClusters) clusters, \(organizationSummary.promotedRecords) promoted. Periodic review: every \(Int(organizationIntervalDays)) day(s)."
+        return "Last review covered \(summary.processedRecords) items, including \(summary.customRecords) custom items. It created \(summary.generatedClusters) groups and reclassified \(summary.promotedRecords) items."
     }
 
     func runSmartOrganizationNow() async {
-        isWorking = true
-        defer { isWorking = false }
-        let summary = runOrganizationPass(trigger: .manual)
-        statusMessage = "Organized \(summary.processedRecords) item(s)"
+        guard isAuthenticated, !serverEnabled, !isWorking,
+              let summary = runOrganizationPass(trigger: .manual) else { return }
+        statusMessage = summary.processedRecords == 1 ? "Organized 1 item" : "Organized \(summary.processedRecords) items"
     }
 
     private var isUITesting: Bool {
@@ -1182,10 +1497,7 @@ final class SecretBoxAppModel: ObservableObject {
         #endif
     }
 
-    private var shouldSkipServerCalls: Bool {
-        environment["SECRETBOX_SKIP_NETWORK"] == "1" || isUITesting || !serverEnabled
-    }
-
+    #if DEBUG
     private var seededRecords: [VaultRecord] {
         [
             VaultRecord(
@@ -1228,19 +1540,11 @@ final class SecretBoxAppModel: ObservableObject {
         }
 
     private func configureLaunchState() {
-        guard isUITesting else {
-            if !serverEnabled {
-                searchResults = localRecords
-                selectedSearchRecord = localRecords.first
-                latestSavedRecord = localRecords.first
-            }
-            return
-        }
-
+        guard isUITesting, let testStore = recordStore as? InMemoryRecordStore else { return }
         // Hermetic start for UI tests: whatever a previous run left behind
         // (in the private test suite, see SecretBoxApp) must not leak in.
         localRecords = []
-        recordStore.clear()
+        testStore.clear()
         for key in [
             Self.localRecordsKey, Self.serverEnabledKey, Self.useServerAIKey,
             Self.organizationLastRunKey, Self.organizationThresholdBucketKey,
@@ -1249,14 +1553,16 @@ final class SecretBoxAppModel: ObservableObject {
         ] {
             defaults.removeObject(forKey: key)
         }
-        serverEnabled = false
         useServerAI = false
         recentQuickAccessIDs = []
         providerConfigured = true
         isAuthenticated = environment["SECRETBOX_UI_TEST_AUTH"] != "logged_out"
-        searchResults = seededRecords
-        selectedSearchRecord = seededRecords.first
-        latestSavedRecord = seededRecords.first
+        guard isAuthenticated else { return }
+        syncRecordFieldsWithSelectedType()
+        // Use the same initial selection on launch and during bootstrap.
+        // On iPhone a transient selection pushes and immediately pops a
+        // detail view, replacing the toolbar as the first action arrives.
+        showLocalRecords()
         searchQuery = environment["SECRETBOX_UI_TEST_QUERY"] ?? ""
         pastedText = environment["SECRETBOX_UI_TEST_PASTED_TEXT"] ?? ""
         statusMessage = "UI test mode"
@@ -1298,31 +1604,29 @@ final class SecretBoxAppModel: ObservableObject {
             return
         }
         if environment["SECRETBOX_UI_TEST_SETTINGS_SHEET"] == "1" {
-            serverEnabled = true
             settingsPresented = true
         }
     }
 
-    /// Editor scroll anchor for docs screenshots (e.g. "permissions"); nil
-    /// outside UI-test mode.
+    /// Snapshot tests pass their own environment, independent of the host.
     var uiTestEditorScrollAnchor: String? {
-        guard isUITesting else { return nil }
-        return environment["SECRETBOX_UI_TEST_EDITOR_SCROLL_TO"]
+        isUITesting ? environment["SECRETBOX_UI_TEST_EDITOR_SCROLL_TO"] : nil
     }
 
-    /// Menu-bar panel mode pin for UI tests and snapshot renders ("capture" /
-    /// "search"); nil outside UI-test mode. Snapshot tests inject the
-    /// environment here because the host process env stays unset.
     var uiTestMenuBarModePin: String? {
-        guard isUITesting else { return nil }
-        return environment["SECRETBOX_UI_TEST_MENU_BAR_MODE"]
+        isUITesting ? environment["SECRETBOX_UI_TEST_MENU_BAR_MODE"] : nil
     }
+    #else
+    var uiTestEditorScrollAnchor: String? { nil }
+    var uiTestMenuBarModePin: String? { nil }
+    #endif
 
     var isUITestRun: Bool {
         isUITesting
     }
 
     private func resetEditorDraft() {
+        editingSource = nil
         if let defaultType = Self.supportedTypes.first {
             selectedTypeID = defaultType.id
         }
@@ -1343,6 +1647,7 @@ final class SecretBoxAppModel: ObservableObject {
         editingClusterID = nil
         editingClusterConfidence = nil
         recordFields = [:]
+        originalFieldKeys = []
         recordHiddenFieldKeys = []
         syncRecordFieldsWithSelectedType()
     }
@@ -1363,11 +1668,13 @@ final class SecretBoxAppModel: ObservableObject {
         pastedTitleOverride = ""
         pastedNoteOverride = ""
         pastedFieldOverrides = [:]
-        editingSignals = record.signals ?? []
+        editingSignals = record.visibleSignals
         editingClusterID = record.clusterID
         editingClusterConfidence = record.clusterConfidence
-        recordFields = Dictionary(uniqueKeysWithValues: record.fields.map { ($0.key, $0.value) })
-        recordHiddenFieldKeys = Set(record.fields.filter(\.hidden).map(\.key))
+        recordFields = record.fieldMap
+        recordHiddenFieldKeys = Set(record.fields.filter(\.isSensitive).map(\.key))
+        if !recordHiddenFieldKeys.contains("username") { recordFields.removeValue(forKey: "username") }
+        originalFieldKeys = Set(recordFields.keys)
         syncRecordFieldsWithSelectedType()
     }
 
@@ -1391,7 +1698,7 @@ final class SecretBoxAppModel: ObservableObject {
             labels: labels,
             secretScheme: nil
         )
-        let fields = makeVaultFields()
+        let fields = makeVaultFields().filter { !$0.isSensitive }
         let redactedExcerpt = CaptureExtraction.scrub(synthesizedText, secret: primarySecret)
         let defaultName = CaptureClassification.recordName(templateType: templateType, keyValues: keyValues, fields: fields)
         let defaultNotes = CaptureClassification.notes(templateType: templateType, keyValues: keyValues, fallback: redactedExcerpt)
@@ -1402,7 +1709,7 @@ final class SecretBoxAppModel: ObservableObject {
 
     private func editorDraftKeyValues() -> [String: String] {
         var keyValues: [String: String] = [:]
-        for (key, value) in recordFields {
+        for (key, value) in recordFields where !isFieldHidden(key) {
             let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty {
                 keyValues[key] = trimmed
@@ -1439,51 +1746,32 @@ final class SecretBoxAppModel: ObservableObject {
         )
     }
 
-    private func upsertLocalRecord(_ record: VaultRecord) {
-        // New content: anything the user had revealed is masked again.
+    private func upsertLocalRecord(_ record: VaultRecord) -> Bool {
+        var next = localRecords
+        if let index = next.firstIndex(where: { $0.id == record.id }) {
+            next[index] = record
+        } else {
+            next.insert(record, at: 0)
+        }
+        guard persist(next) else { return false }
         concealSecrets(ofRecord: record.id)
         latestSavedRecord = record
         selectedSearchRecord = record
-        if let localIndex = localRecords.firstIndex(where: { $0.id == record.id }) {
-            localRecords[localIndex] = record
-        } else {
-            localRecords.insert(record, at: 0)
-        }
-        persistLocalRecords()
-        if let existingIndex = searchResults.firstIndex(where: { $0.id == record.id }) {
-            searchResults[existingIndex] = record
-        } else {
-            searchResults.insert(record, at: 0)
-        }
+        searchQuery = ""
+        searchResults = localRecords
+        return true
     }
 
-    private func loadLocalRecords() {
-        let data = recordStore.loadData() ?? migrateLegacyLocalRecords()
-        guard let data else {
-            localRecords = []
-            return
-        }
+    /// A failed Keychain write leaves the visible vault and draft intact.
+    private func persist(_ records: [VaultRecord]) -> Bool {
+        guard isAuthenticated, !serverEnabled else { return false }
         do {
-            localRecords = try JSONDecoder().decode([VaultRecord].self, from: data)
+            try vault.write(records)
+            localRecords = records
+            return true
         } catch {
-            localRecords = []
-        }
-    }
-
-    /// One-time migration from the legacy plaintext UserDefaults blob.
-    private func migrateLegacyLocalRecords() -> Data? {
-        guard let legacy = defaults.data(forKey: Self.localRecordsKey) else { return nil }
-        recordStore.save(legacy)
-        defaults.removeObject(forKey: Self.localRecordsKey)
-        return legacy
-    }
-
-    private func persistLocalRecords() {
-        do {
-            let data = try JSONEncoder().encode(localRecords)
-            recordStore.save(data)
-        } catch {
-            statusMessage = "Failed to persist local records"
+            statusMessage = "Couldn’t save to Keychain. Check device access and try again."
+            return false
         }
     }
 
@@ -1517,7 +1805,7 @@ final class SecretBoxAppModel: ObservableObject {
     }
 
     private var unresolvedCustomRecords: [VaultRecord] {
-        localRecords.filter { ($0.templateType ?? $0.itemType) == "custom" }
+        localRecords.filter { !$0.effectivePermissions.readOnly && ($0.templateType ?? $0.itemType) == "custom" }
     }
 
     private func organizationThresholdBucket(for customCount: Int) -> Int {
@@ -1526,12 +1814,14 @@ final class SecretBoxAppModel: ObservableObject {
     }
 
     @discardableResult
-    private func runOrganizationPass(trigger: OrganizationTrigger) -> OrganizationRunSummary {
+    private func runOrganizationPass(trigger: OrganizationTrigger) -> OrganizationRunSummary? {
         let now = Date()
         let previousSelectionID = selectedSearchRecord?.id
         let previousLatestID = latestSavedRecord?.id
-        var processed = localRecords.map(reclassifyLocalRecord)
-        let customGroups = Dictionary(grouping: processed.enumerated().filter { ($0.element.templateType ?? $0.element.itemType) == "custom" }) { pair in
+        var processed = localRecords.map { $0.effectivePermissions.readOnly ? $0 : reclassifyLocalRecord($0) }
+        let customGroups = Dictionary(grouping: processed.enumerated().filter {
+            !$0.element.effectivePermissions.readOnly && ($0.element.templateType ?? $0.element.itemType) == "custom"
+        }) { pair in
             customClusterSignature(for: pair.element)
         }
 
@@ -1569,15 +1859,14 @@ final class SecretBoxAppModel: ObservableObject {
             }
         }
 
-        localRecords = processed
-        persistLocalRecords()
+        guard persist(processed) else { return nil }
 
         if searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             searchResults = localRecords
         } else {
             searchResults = rankedLocalResults(for: searchQuery, source: localRecords)
         }
-        if let previousSelectionID, let refreshedSelection = localRecords.first(where: { $0.id == previousSelectionID }) {
+        if let previousSelectionID, let refreshedSelection = searchResults.first(where: { $0.id == previousSelectionID }) {
             selectedSearchRecord = refreshedSelection
         } else {
             selectedSearchRecord = searchResults.first
@@ -1590,7 +1879,7 @@ final class SecretBoxAppModel: ObservableObject {
 
         let summary = OrganizationRunSummary(
             trigger: trigger.rawValue,
-            processedRecords: processed.count,
+            processedRecords: processed.filter { !$0.effectivePermissions.readOnly }.count,
             customRecords: processed.filter { ($0.templateType ?? $0.itemType) == "custom" }.count,
             reclusteredRecords: reclusteredRecords,
             promotedRecords: promotedRecords,
@@ -1608,7 +1897,7 @@ final class SecretBoxAppModel: ObservableObject {
     }
 
     private func reclassifyLocalRecord(_ record: VaultRecord) -> VaultRecord {
-        let keyValues = record.fieldMap.reduce(into: [String: String]()) { partialResult, pair in
+        let keyValues = record.visibleFieldMap.reduce(into: [String: String]()) { partialResult, pair in
             let trimmed = pair.value.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty {
                 partialResult[pair.key] = trimmed
@@ -1658,21 +1947,18 @@ final class SecretBoxAppModel: ObservableObject {
             components.append(record.notes)
         }
         components.append(contentsOf: keyValues.sorted(by: { $0.key < $1.key }).map { "\($0.key)=\($0.value)" })
-        if let secret = record.primarySecret, !secret.isEmpty {
-            components.append("password=\(secret)")
-        }
         return components.joined(separator: " ")
     }
 
     private func aggregateOrganizationDecision(for records: [VaultRecord]) -> (clusterDecision: ClusterDecision, templateType: String, clusterLabel: String) {
-        let mergedSignals = CaptureClassification.deduplicated(records.flatMap { $0.signals ?? [] })
+        let mergedSignals = CaptureClassification.deduplicated(records.flatMap(\.visibleSignals))
         let mergedKeyValues = records.reduce(into: [String: String]()) { partialResult, record in
-            for field in record.fields where partialResult[field.key] == nil && !field.value.isEmpty {
+            for field in record.fields where !field.isSensitive && partialResult[field.key] == nil && !field.value.isEmpty {
                 partialResult[field.key] = field.value
             }
         }
         let mergedText = records
-            .map { normalizeUnstructuredInput(organizationSourceText(for: $0, keyValues: $0.fieldMap)) }
+            .map { normalizeUnstructuredInput(organizationSourceText(for: $0, keyValues: $0.visibleFieldMap)) }
             .joined(separator: " ")
         let clusterDecision = CaptureClassification.decideCluster(for: mergedSignals, text: mergedText, keyValues: mergedKeyValues)
         let templateType = CaptureClassification.templateType(
@@ -1687,7 +1973,7 @@ final class SecretBoxAppModel: ObservableObject {
     }
 
     private func customClusterSignature(for record: VaultRecord) -> String {
-        let signals = record.signals ?? []
+        let signals = record.visibleSignals
         if signals.isEmpty {
             return "freeform"
         }
@@ -1843,6 +2129,11 @@ final class SecretBoxAppModel: ObservableObject {
     }
 
     private func rankedLocalResults(for query: String, source: [VaultRecord]) -> [VaultRecord] {
+        guard !query.isEmpty else { return [] }
+        // Swift String equality normalizes canonically equivalent characters.
+        // The server and a credential's destination can distinguish the bytes.
+        let exact = source.filter { $0.primarySecret?.utf8.elementsEqual(query.utf8) == true }
+        if !exact.isEmpty { return exact }
         let normalized = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !normalized.isEmpty else { return [] }
 
@@ -1872,7 +2163,7 @@ final class SecretBoxAppModel: ObservableObject {
         }
 
         bump(record.title, contains: 120, exact: 180)
-        bump(record.description, contains: 40, exact: 60)
+        bump(record.notesForDisplay, contains: 40, exact: 60)
         bump(record.recordType, contains: 10, exact: 20)
 
         for tag in record.tags {
@@ -1909,7 +2200,7 @@ final class SecretBoxAppModel: ObservableObject {
             "access_key": 50
         ]
 
-        for field in record.fields {
+        for field in record.fields where !field.isSensitive {
             let weight = prioritizedFieldWeights[field.key] ?? 25
             bump(field.value, contains: weight, exact: weight + 20)
         }
@@ -1921,12 +2212,9 @@ final class SecretBoxAppModel: ObservableObject {
             .principal: 70,
             .secret: 10
         ]
-        if let signals = record.signals {
-            for signal in signals {
-                let baseWeight = signalWeightsByCategory[signal.category, default: 20]
-                let exactWeight = baseWeight + 20
-                bump(signal.normalizedValue, contains: baseWeight, exact: exactWeight)
-            }
+        for signal in record.visibleSignals where signal.category != .secret {
+            let weight = signalWeightsByCategory[signal.category, default: 20]
+            bump(signal.normalizedValue, contains: weight, exact: weight + 20)
         }
 
         return score
@@ -1934,19 +2222,7 @@ final class SecretBoxAppModel: ObservableObject {
 
 
     private func clusterPreferredValue(for record: VaultRecord, names: [String]) -> String? {
-        if let signals = record.signals {
-            for name in names {
-                if let signal = signals.first(where: { $0.name == name }) {
-                    return signal.value
-                }
-            }
-        }
-        for name in names {
-            if let value = record.fieldMap[name] {
-                return value
-            }
-        }
-        return nil
+        record.visibleValue(for: names)
     }
 
     private func sortRecordsWithinCluster(_ records: [VaultRecord]) -> [VaultRecord] {
@@ -1986,15 +2262,27 @@ final class SecretBoxAppModel: ObservableObject {
     private func makeVaultFields() -> [VaultField] {
         var fields: [VaultField] = []
         var consumedKeys = Set<String>()
-        if !recordUsername.isEmpty {
+        // A password rotation should not rename custom fields, lose a hidden
+        // value containing spaces or replace a server's section/order hints.
+        for var field in editingSource?.fields ?? [] where field.key != "source_excerpt" {
+            let key = field.key
+            if consumedKeys.insert(key).inserted {
+                let value = key == "username" && !isFieldHidden(key) ? recordUsername : recordFields[key, default: ""]
+                guard !value.isEmpty else { continue }
+                field.value = value
+            }
+            field.hidden = isFieldHidden(key)
+            fields.append(field)
+        }
+        if !consumedKeys.contains("username") && !recordUsername.isEmpty && !isFieldHidden("username") {
             fields.append(VaultField(key: "username", label: "Username", value: recordUsername, valueType: "text", semantic: "username", hidden: false, section: "Auth", order: 0))
             consumedKeys.insert("username")
         }
 
         for (order, templateField) in selectedType.fields.enumerated() {
             let value = recordFields[templateField.key, default: ""]
-            guard !value.isEmpty else { continue }
-            if templateField.key == "username" {
+            guard !consumedKeys.contains(templateField.key), !value.isEmpty else { continue }
+            if templateField.key == "username" && !isFieldHidden("username") {
                 continue
             }
             consumedKeys.insert(templateField.key)
@@ -2016,7 +2304,7 @@ final class SecretBoxAppModel: ObservableObject {
             .filter { key in
                 !consumedKeys.contains(key)
                     && key != "source_excerpt"
-                    && !(recordFields[key, default: ""].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    && !recordFields[key, default: ""].isEmpty
             }
             .sorted()
 

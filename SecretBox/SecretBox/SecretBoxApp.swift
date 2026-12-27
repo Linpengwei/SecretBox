@@ -1,62 +1,54 @@
-//
-//  SecretBoxApp.swift
-//  SecretBox
-//
-//  Created by liu hanze on 2026/4/4.
-//
-
-#if canImport(AppKit)
-import AppKit
-#elseif canImport(UIKit)
-import UIKit
-#endif
 import SwiftUI
-import os
 
 @main
 struct SecretBoxApp: App {
-    private static let isRunningTests = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
-    // UI tests launch the real app bundle with SECRETBOX_UI_TEST=1: same bundle
-    // id, same Keychain item and same UserDefaults domain as the installed app.
-    private static let isUITestLaunch = ProcessInfo.processInfo.environment["SECRETBOX_UI_TEST"] == "1"
-
-    // The test host must never touch the real Keychain: unit tests inject their
-    // own stores, but the host app instance would otherwise hit a keychain ACL
-    // prompt at launch (the vault item belongs to the installed Release app)
-    // and hang the runner.
-    // A UI-test launch gets the same treatment: an in-memory vault and a
-    // private preferences suite, so the test hooks (which reset state) can
-    // only ever clear test data — never the user's vault or settings.
-    @StateObject private var model = SecretBoxAppModel(
-        defaults: isUITestLaunch ? Self.uiTestDefaults : .standard,
-        recordStore: isRunningTests || isUITestLaunch ? InMemoryRecordStore() : KeychainRecordStore()
-    )
-    // No menu-bar panel in a test host or a UI-test launch: tests drive the
-    // main window, and a live extra would only add a second surface.
-    private let isUITestRun = Self.isRunningTests || Self.isUITestLaunch
-
-    private static var uiTestDefaults: UserDefaults {
-        UserDefaults(suiteName: "Hendrix.SecretBox.uitests") ?? .standard
-    }
-
-    init() {
-        #if os(macOS)
-        Self.reapFrozenSiblingInstances()
+    static var isTestHost: Bool {
+        #if DEBUG
+        let environment = ProcessInfo.processInfo.environment
+        return environment["XCTestConfigurationFilePath"] != nil
+            || environment["SECRETBOX_UI_TEST"] == "1"
+        #else
+        return false
         #endif
     }
+
+    private static func makeModel() -> SecretBoxAppModel {
+        #if DEBUG
+        if isTestHost {
+            guard let defaults = UserDefaults(suiteName: "Hendrix.SecretBox.uitests") else {
+                preconditionFailure("A private preferences suite is required for test launches.")
+            }
+            return SecretBoxAppModel(
+                defaults: defaults, recordStore: InMemoryRecordStore(), reauthGate: StubReauthGate(nextResult: true)
+            )
+        }
+        #endif
+        let model = SecretBoxAppModel()
+        #if os(macOS)
+        model.monitorDevice()
+        #endif
+        return model
+    }
+
+    @StateObject private var model = makeModel()
+    @Environment(\.scenePhase) private var phase
 
     var body: some Scene {
         #if os(macOS)
         Window("SecretBox", id: "main") {
             ContentView(model: model)
         }
-
-        // The real menu-bar panel is not instantiated under test.
+        .defaultSize(width: 1200, height: 780)
+        .commands {
+            CommandGroup(after: .appSettings) {
+                Button("Lock SecretBox") { model.lock() }
+                    .keyboardShortcut("l", modifiers: [.command, .control])
+                    .disabled(!model.isAuthenticated)
+            }
+        }
         MenuBarExtra("SecretBox", systemImage: "key.fill") {
-            if isUITestRun {
-                EmptyView()
-            } else {
-                RecordVaultView(model: model, compact: true)
+            if !Self.isTestHost {
+                MenuBarVault(model: model)
             }
         }
         .menuBarExtraStyle(.window)
@@ -64,34 +56,45 @@ struct SecretBoxApp: App {
         WindowGroup {
             ContentView(model: model)
         }
+        .onChange(of: phase) { _, phase in
+            if phase == .background { model.lock() }
+        }
         #endif
     }
+}
 
-    #if os(macOS)
-    // A SecretBox instance left traced or stopped by an abandoned Xcode debug
-    // session is invisible but still registered with LaunchServices, so opening
-    // the app merely "activates" the frozen process and nothing ever appears.
-    // Reap such siblings so the launch proceeds; healthy instances are left
-    // alone (the test host legitimately runs alongside the installed Release
-    // app, and this instance itself must stay).
-    private static func reapFrozenSiblingInstances() {
-        guard let bundleID = Bundle.main.bundleIdentifier else { return }
-        let siblings = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
-            .filter { $0.processIdentifier != getpid() }
-        let logger = Logger(subsystem: bundleID, category: "launch")
-        for app in siblings where isProcessFrozen(app.processIdentifier) {
-            logger.warning("Terminating frozen sibling instance (pid \(app.processIdentifier, privacy: .public)) left by an abandoned debug session")
-            kill(app.processIdentifier, SIGKILL)
+#if os(macOS)
+private struct MenuBarVault: View {
+    @ObservedObject var model: SecretBoxAppModel
+    @Environment(\.openWindow) private var openWindow
+
+    private var panelTitle: String {
+        guard model.isAuthenticated else { return "SecretBox is locked" }
+        return model.editorPresented ? "Editing in the main window" : model.activeVaultName
+    }
+
+    var body: some View {
+        if model.isAuthenticated && !model.serverEnabled && !model.editorPresented {
+            RecordVaultView(model: model, compact: true)
+        } else {
+            VStack(spacing: 12) {
+                Label(panelTitle,
+                      systemImage: model.isAuthenticated ? "key.fill" : "lock.fill")
+                    .font(.headline)
+                    .lineLimit(2)
+                Button("Open SecretBox") {
+                    openWindow(id: "main")
+                    NSApp.activate()
+                }
+                .buttonStyle(.borderedProminent)
+            }
+            .padding()
+            .frame(width: 300)
+        }
+        if model.isAuthenticated {
+            Button("Lock now", systemImage: "lock") { model.lock() }
+                .padding(.bottom, 10)
         }
     }
-
-    private static func isProcessFrozen(_ pid: pid_t) -> Bool {
-        var info = kinfo_proc()
-        var size = MemoryLayout<kinfo_proc>.stride
-        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
-        guard sysctl(&mib, 4, &info, &size, nil, 0) == 0 else { return false }
-        // SSTOP: process stopped (e.g. SIGSTOP); P_TRACED: held by a debugger.
-        return Int32(info.kp_proc.p_stat) == SSTOP || info.kp_proc.p_flag & P_TRACED != 0
-    }
-    #endif
 }
+#endif

@@ -1,0 +1,23 @@
+name: Feature request · 功能提案
+description: Explain the workflow and desired outcome. 描述使用场景及预期结果。
+title: "[Feature] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        See the [roadmap](https://github.com/Linpengwei/SecretBox/blob/main/ROADMAP.md). Use fictional examples only.
+        请先参考[路线图](https://github.com/Linpengwei/SecretBox/blob/main/ROADMAP.zh-CN.md)。示例仅限虚构数据。
+  - type: textarea
+    id: problem
+    attributes:
+      label: What are you trying to do today? · 你希望完成什么任务？
+      description: Include the platform and current workaround if relevant. 可注明平台和当前做法。
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: What would success look like? · 如何验证问题已解决？
+      description: Mention any change to what another device or agent can see. 请说明其他设备或代理的可见范围是否改变。
+    validations:
+      required: true

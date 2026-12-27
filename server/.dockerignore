@@ -1,0 +1,9 @@
+# Only application sources, static UI and the hashed runtime lock may enter the build.
+**
+!requirements.lock
+!app/
+!app/*.py
+!app/static/
+!app/static/dashboard.html
+app/**/__pycache__/
+app/**/*.pyc

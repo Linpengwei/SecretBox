@@ -3,14 +3,8 @@ import SwiftUI
 import XCTest
 @testable import SecretBox
 
-/// Renders the documentation screenshots in `docs/screenshots/` from
-/// deterministic demo data (InMemoryRecordStore + fake credentials only —
-/// never the user's real vault) via offscreen SnapshotLite rendering.
-///
-/// The committed captures are REAL window screenshots taken from the running
-/// app (Retina, dark appearance). To avoid clobbering them, this generator
-/// only writes when SECRETBOX_DOCS_RENDER=1 is set — it then produces
-/// synthetic fallbacks at the same paths.
+/// Render the shipping SwiftUI views in an offscreen window using only
+/// synthetic records. The explicit docs mode never runs in normal tests.
 @MainActor
 final class DocsScreenshotsTests: XCTestCase {
     @MainActor
@@ -63,7 +57,7 @@ final class DocsScreenshotsTests: XCTestCase {
 
     func testGenerateDocumentationScreenshots() async throws {
         guard ProcessInfo.processInfo.environment["SECRETBOX_DOCS_RENDER"] == "1" else {
-            throw XCTSkip("docs/screenshots holds real-app captures; set SECRETBOX_DOCS_RENDER=1 to regenerate synthetic ones")
+            throw XCTSkip("Use ./scripts/test-macos.sh docs to regenerate documentation images.")
         }
         // Documentation captures use the dark appearance — it matches the
         // product's night-vault aesthetic and the dark ops dashboard.
@@ -75,43 +69,38 @@ final class DocsScreenshotsTests: XCTestCase {
             defaults: freshDefaults(),
             recordStore: InMemoryRecordStore()
         )
-        try save(LoginView(model: loggedOut), size: CGSize(width: 960, height: 1080), appearance: dark, named: "login")
+        try save(LoginView(model: loggedOut), size: CGSize(width: 460, height: 540), appearance: dark, named: "login")
 
-        // 2. Main vault window: browser + detail with the live TOTP code.
+        // 2. Vault browser and selected item, without a ticking verification code.
         let model = await makeDemoModel()
-        model.searchQuery = "billing"
+        model.searchQuery = ""
         await model.searchPasswords()
-        try save(SearchVaultView(model: model), size: CGSize(width: 2400, height: 1500), appearance: dark, named: "vault-main")
+        model.selectedSearchRecord = model.filteredResults.first(where: { $0.totp == nil })
+        try save(SearchVaultView(model: model), size: CGSize(width: 1240, height: 850), appearance: dark, named: "vault-main")
 
         // 3. Quick capture sheet with detected preview.
         let captureModel = await makeDemoModel()
         captureModel.beginCreate()
         captureModel.pastedText = "redis://default:RedisProd%232026@redis-cache.internal:6379/0 env=prod service=session-cache"
-        try save(VaultItemEditorView(model: captureModel), size: CGSize(width: 1640, height: 1240), appearance: dark, named: "quick-capture")
+        try save(VaultItemEditorView(model: captureModel), size: CGSize(width: 820, height: 620), appearance: dark, named: "quick-capture")
 
         // 4. Editor: TOTP + permission matrix on an existing record.
         if let record = model.filteredResults.first(where: { $0.totp != nil }) ?? model.filteredResults.first {
             model.beginEditing(record)
         }
-        try save(VaultItemEditorView(model: model), size: CGSize(width: 1640, height: 1560), appearance: dark, named: "edit-totp-permissions")
+        try save(VaultItemEditorView(model: model), size: CGSize(width: 820, height: 920), appearance: dark, named: "edit-totp-permissions")
 
         // 5. Settings sheet.
         let settingsModel = await makeDemoModel()
-        settingsModel.serverEnabled = true
-        try save(SettingsView(model: settingsModel), size: CGSize(width: 1160, height: 1080), appearance: dark, named: "settings")
+        try save(SettingsView(model: settingsModel), size: CGSize(width: 540, height: 620), appearance: dark, named: "settings")
 
         // 6. macOS menu bar panel: capture (left) and quick access (right).
-        //    Both models seed their vault after construction (UI-test init
-        //    wipes the store), and the recent list is built by driving quick
-        //    copies — the last one (the TOTP record) leaves its feedback
-        //    capsule in place for the render.
+        //    Render an empty capture panel and a populated list of recent copies.
         let menubarCaptureModel = SecretBoxAppModel(
             environment: ["SECRETBOX_UI_TEST": "1", "SECRETBOX_UI_TEST_AUTH": "logged_in"],
             defaults: freshDefaults(),
             recordStore: InMemoryRecordStore()
         )
-        await seedDemoVault(into: menubarCaptureModel)
-        menubarCaptureModel.pastedText = "kafka brokers=stream-a.internal:9092,stream-b.internal:9092 username=stream_ro password=StreamRO#2026 topic=stream.events env=prod"
 
         let menubarSearchModel = SecretBoxAppModel(
             environment: ["SECRETBOX_UI_TEST": "1", "SECRETBOX_UI_TEST_AUTH": "logged_in",
@@ -124,17 +113,11 @@ final class DocsScreenshotsTests: XCTestCase {
             await menubarSearchModel.quickAccessCopyPassword(for: record)
         }
 
-        try save(
-            HStack(spacing: 24) {
-                RecordVaultView(model: menubarCaptureModel, compact: true)
-                RecordVaultView(model: menubarSearchModel, compact: true)
-            }
-            .padding(28)
-            .background(Color(nsColor: .windowBackgroundColor)),
-            size: CGSize(width: 740, height: 620),
-            appearance: dark,
-            named: "menubar-panels"
-        )
+        let panelSize = CGSize(width: 320, height: 520)
+        try save(RecordVaultView(model: menubarCaptureModel, compact: true),
+                 size: panelSize, appearance: dark, named: "menubar-capture")
+        try save(RecordVaultView(model: menubarSearchModel, compact: true),
+                 size: panelSize, appearance: dark, named: "menubar-retrieve")
     }
 }
 #endif

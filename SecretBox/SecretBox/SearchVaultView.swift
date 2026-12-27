@@ -33,6 +33,10 @@ struct SearchVaultView: View {
             .navigationTitle("SecretBox")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("Lock vault", systemImage: "lock") { model.lock() }
+                        .accessibilityIdentifier("toolbar.lock")
+                }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
                         model.beginCreate()
@@ -45,8 +49,9 @@ struct SearchVaultView: View {
                     Button {
                         Task { await model.runSmartOrganizationNow() }
                     } label: {
-                        Label("AI Organize", systemImage: "wand.and.stars")
+                        Label("Organize locally", systemImage: "wand.and.stars")
                     }
+                    .disabled(model.serverEnabled)
                     .accessibilityIdentifier("toolbar.organize")
                 }
                 ToolbarItem(placement: .topBarTrailing) {
@@ -278,15 +283,7 @@ struct SearchVaultView: View {
     }
 
     private var sidebarBackground: some View {
-        Group {
-            if #available(iOS 26.0, macOS 26.0, *) {
-                RoundedRectangle(cornerRadius: 0, style: .continuous)
-                    .fill(Color.clear)
-                    .glassEffect(.regular.tint(.white.opacity(0.18)), in: .rect(cornerRadius: 0))
-            } else {
-                AppTheme.underPageBackground(colorScheme)
-            }
-        }
+        AppTheme.underPageBackground(colorScheme)
     }
 
     private func selectionFill(for id: String) -> some ShapeStyle {
@@ -306,6 +303,11 @@ struct SearchVaultView: View {
             VStack(alignment: .leading, spacing: 14) {
                 HStack(spacing: 12) {
                     TextField("Search vault", text: $model.searchQuery)
+                        .autocorrectionDisabled()
+                        #if os(iOS)
+                        .textInputAutocapitalization(.never)
+                        #endif
+                        .privacySensitive()
                         .textFieldStyle(.roundedBorder)
                         .focused($isSearchFocused)
                         .accessibilityIdentifier("dashboard.searchField")
@@ -321,6 +323,11 @@ struct SearchVaultView: View {
                 }
 
                 VStack(alignment: .leading, spacing: 2) {
+                    Label(model.activeVaultName, systemImage: model.serverEnabled ? "server.rack" : "lock.shield")
+                        .font(.caption)
+                        .lineLimit(1)
+                        .foregroundStyle(.secondary)
+                        .accessibilityIdentifier("dashboard.activeVault")
                     Text(model.browserTitle)
                         .font(.title3.weight(.semibold))
                     Text(model.browserSubtitle)
@@ -338,7 +345,7 @@ struct SearchVaultView: View {
                 LazyVStack(spacing: 10) {
                     ForEach(model.filteredResults) { record in
                         Button {
-                            model.selectedSearchRecord = record
+                            Task { await model.selectRecord(record) }
                         } label: {
                             VStack(alignment: .leading, spacing: 8) {
                                 HStack(alignment: .top) {
@@ -369,12 +376,46 @@ struct SearchVaultView: View {
                         }
                         .buttonStyle(.plain)
                         .accessibilityIdentifier("results.row.\(record.id)")
-                        .accessibilityLabel(model.selectedSearchRecord?.id == record.id ? "selected-result" : "result")
+                        .accessibilityLabel(record.title)
+                        .accessibilityAddTraits(model.selectedSearchRecord?.id == record.id ? .isSelected : [])
                     }
                 }
                 .padding(16)
             }
             .scrollDismissesKeyboard(.immediately)
+            .overlay {
+                if model.filteredResults.isEmpty {
+                    if model.searchQuery.isEmpty {
+                        ContentUnavailableView {
+                            Label("No items", systemImage: "tray")
+                        } description: {
+                            Text("Use Quick capture to add a credential.")
+                        } actions: {
+                            if model.serverEnabled {
+                                Button("Refresh") { Task { await model.searchPasswords() } }
+                            }
+                        }
+                    } else {
+                        ContentUnavailableView {
+                            Label("No matches", systemImage: "magnifyingglass")
+                        } actions: {
+                            Button("Clear search") {
+                                model.searchQuery = ""
+                                Task { await model.searchPasswords() }
+                            }
+                        }
+                    }
+                }
+            }
+            #if os(macOS)
+            Divider()
+            Text(model.statusMessage)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .padding(12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .accessibilityIdentifier("app.status")
+            #endif
         }
         .background(browserBackground)
     }
@@ -395,8 +436,8 @@ struct SearchVaultView: View {
     private var itemDetail: some View {
         VStack(spacing: 0) {
             detailHeader
-                .padding(.horizontal, 24)
-                .padding(.vertical, 18)
+                .padding(.horizontal, 18)
+                .padding(.vertical, 12)
 
             Divider()
 
@@ -404,7 +445,7 @@ struct SearchVaultView: View {
                 VStack(alignment: .leading, spacing: 18) {
                     detailCard
                 }
-                .padding(24)
+                .padding(16)
                 .frame(maxWidth: .infinity, alignment: .topLeading)
             }
             .scrollDismissesKeyboard(.immediately)
@@ -413,58 +454,23 @@ struct SearchVaultView: View {
     }
 
     private var detailBackground: some View {
-        Group {
-            if #available(iOS 26.0, macOS 26.0, *) {
-                RoundedRectangle(cornerRadius: 0, style: .continuous)
-                    .fill(Color.clear)
-                    .glassEffect(.regular.tint(.white.opacity(0.15)), in: .rect(cornerRadius: 0))
-            } else {
-                AppTheme.pageBackground(colorScheme)
-            }
-        }
+        AppTheme.pageBackground(colorScheme)
     }
 
     private var detailHeader: some View {
-        HStack(alignment: .top) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text("Captured Details")
-                    .font(.title3.weight(.semibold))
-                Text("Structured view from clustered signals")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-
-            Spacer()
-
-            detailActions
+        HStack(spacing: 8) {
+            #if os(macOS)
+            quickCaptureButton
+            #endif
+            Spacer(minLength: 0)
+            editButton
+            copyAIRefButton
+            copyPasswordButton
         }
-    }
-
-    private var detailActions: some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: 10) {
-                quickCaptureButton
-                editButton
-                copyPasswordButton
-                copyAIRefButton
-            }
-
-            VStack(alignment: .trailing, spacing: 8) {
-                quickCaptureButton
-                HStack(spacing: 10) {
-                    editButton
-                    copyPasswordButton
-                    copyAIRefButton
-                }
-            }
-
-            VStack(alignment: .trailing, spacing: 8) {
-                quickCaptureButton
-                editButton
-                copyPasswordButton
-                copyAIRefButton
-            }
-        }
+        #if os(iOS)
+        .labelStyle(.iconOnly)
+        .controlSize(.large)
+        #endif
     }
 
     private var quickCaptureButton: some View {
@@ -477,9 +483,12 @@ struct SearchVaultView: View {
 
     @ViewBuilder
     private var editButton: some View {
-        if let selectedRecord = model.selectedSearchRecord ?? model.filteredResults.first {
-            Button("Edit") {
-                model.beginEditing(selectedRecord)
+        if let selectedRecord = detailRecord {
+            Button("Edit", systemImage: "pencil") {
+                Task {
+                    guard await model.requestSecretUse(for: selectedRecord, action: "edit this item") else { return }
+                    model.beginEditing(selectedRecord)
+                }
             }
             .buttonStyle(.bordered)
             .disabled(selectedRecord.effectivePermissions.readOnly)
@@ -489,8 +498,8 @@ struct SearchVaultView: View {
 
     @ViewBuilder
     private var copyPasswordButton: some View {
-        if let record = model.selectedSearchRecord, let password = record.password {
-            Button("Copy password") {
+        if let record = detailRecord, let password = record.password {
+            Button("Copy password", systemImage: "doc.on.doc") {
                 Task {
                     guard await model.requestSecretUse(for: record, action: "copy the password") else { return }
                     model.copyPassword(password)
@@ -510,8 +519,8 @@ struct SearchVaultView: View {
     /// clipboard tools for agents stay off until the user asks for them.
     @ViewBuilder
     private var copyAIRefButton: some View {
-        if let record = model.selectedSearchRecord ?? model.filteredResults.first, record.password != nil {
-            Button("Copy AI reference") {
+        if !model.serverEnabled, let record = detailRecord, record.password != nil {
+            Button("Copy AI reference", systemImage: "link") {
                 if record.effectivePermissions.aiAccess != .none {
                     model.copyAIReference(for: record)
                 } else {
@@ -529,8 +538,9 @@ struct SearchVaultView: View {
                 titleVisibility: .visible
             ) {
                 Button("Share metadata only and copy reference") {
-                    model.setAIAccess(id: record.id, level: .metadata)
-                    model.copyAIReference(for: record)
+                    if model.setAIAccess(id: record.id, level: .metadata) {
+                        model.copyAIReference(for: record)
+                    }
                     recordPendingAIReference = nil
                 }
                 Button("Cancel", role: .cancel) {
@@ -542,9 +552,13 @@ struct SearchVaultView: View {
         }
     }
 
+    private var detailRecord: VaultRecord? {
+        model.selectedSearchRecord ?? (model.serverEnabled ? nil : model.filteredResults.first)
+    }
+
     private var detailCard: some View {
         VStack(alignment: .leading, spacing: 18) {
-            if let record = model.selectedSearchRecord ?? model.filteredResults.first {
+            if let record = detailRecord {
                 HStack(alignment: .top) {
                     VStack(alignment: .leading, spacing: 6) {
                         Text(record.title)
@@ -561,22 +575,12 @@ struct SearchVaultView: View {
                     }
                 }
 
-                Text(detailDescription(for: record))
-                    .font(.body)
-
-                if let clusterLabel = record.clusterLabel, !clusterLabel.isEmpty {
-                    Text("Organized as \(clusterLabel)")
-                        .font(.caption)
+                if let cluster = record.clusterLabel, !cluster.isEmpty {
+                    Label(cluster, systemImage: "folder")
+                        .font(.callout)
                         .foregroundStyle(.secondary)
                         .accessibilityIdentifier("detail.clusterLabel")
                 }
-
-                Text(record.title)
-                    .font(.caption2)
-                    .foregroundStyle(.clear)
-                    .accessibilityIdentifier("detail.titleValue")
-                    .accessibilityLabel(record.title)
-                    .accessibilityValue(record.title)
 
                 let tags = displayTags(for: record)
                 if !tags.isEmpty {
@@ -585,54 +589,16 @@ struct SearchVaultView: View {
 
                 Divider()
 
-                let clusterRows = clusterSchemaRows(for: record)
-                if !clusterRows.isEmpty {
-                    itemSection(title: "Cluster Schema") {
-                        ForEach(clusterRows, id: \.key) { row in
-                            detailRow(row.label, row.value)
-                        }
-                    }
-                }
-
-                let contextRows = signalRows(for: record)
-                if !contextRows.isEmpty {
-                    itemSection(title: "Detected Context") {
-                        ForEach(contextRows, id: \.key) { row in
-                            detailRow(row.label, row.value)
-                        }
-                    }
-                }
-
-                itemSection(title: "Identity") {
-                    if let username = record.username, !username.isEmpty {
-                        detailRow("Username", username)
-                    } else if let account = preferredValue(for: record, names: ["account"]) {
-                        detailRow("Account", account)
-                    } else {
-                        detailRow("Principal", "Not set")
-                    }
-                }
-
-                ForEach(record.groupedFields, id: \.title) { group in
-                    itemSection(title: group.title) {
-                        ForEach(group.fields) { field in
-                            if !field.value.isEmpty, field.key != "username", !detailSuppressedFieldKeys.contains(field.key) {
-                                if field.hidden {
-                                    concealableRow(record, key: "field.\(field.key)", label: field.label, value: field.value)
-                                } else {
-                                    detailRow(field.label, field.value)
-                                }
-                            }
-                        }
-                    }
+                if let user = record.username ?? preferredValue(for: record, names: ["account"]), !user.isEmpty {
+                    detailRow("Username", user)
                 }
 
                 if let password = record.password {
                     itemSection(title: "Secret") {
                         if record.effectivePermissions.hideSecret {
-                            HStack(alignment: .firstTextBaseline) {
-                                detailRow("Password", String(repeating: "•", count: 12), monospaced: true)
-                                Text("Hidden · copyable, never displayed")
+                            VStack(alignment: .leading, spacing: 4) {
+                                detailRow("Password", SecretBoxAppModel.secretMask, monospaced: true)
+                                Text("Hidden. You can still copy this password.")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
@@ -644,17 +610,43 @@ struct SearchVaultView: View {
 
                 if let totp = record.totp {
                     itemSection(title: "Two-step verification") {
-                        TOTPLiveCodeSection(
+                        TOTPCodeView(
                             secret: totp,
-                            masked: record.effectivePermissions.hideSecret
-                        ) { code in
-                            Task {
-                                guard await model.requestSecretUse(for: record, action: "copy the verification code") else { return }
-                                model.copyTOTPCode(code)
+                            masked: record.effectivePermissions.hideSecret || record.effectivePermissions.requireReauth
+                        ) {
+                            Task { await model.copyVerificationCode(for: record) }
+                        }
+                    }
+                }
+
+                ForEach(record.groupedFields, id: \.title) { group in
+                    let fields = group.fields.filter { field in
+                        !field.value.isEmpty && field.key != "source_excerpt"
+                            && (field.isSensitive || !["username", "account"].contains(field.key)
+                                || (field.key == "account" && record.username != nil))
+                    }
+                    if !fields.isEmpty {
+                        itemSection(title: group.title) {
+                            ForEach(fields) { field in
+                                if field.isSensitive {
+                                    concealableRow(record, key: "field.\(field.key)", label: field.label, value: field.value)
+                                } else {
+                                    detailRow(field.label, field.value)
+                                }
                             }
                         }
                     }
                 }
+
+                if !record.notes.isEmpty {
+                    itemSection(title: "Notes") {
+                        Text(record.notesForDisplay)
+                            .textSelection(.enabled)
+                    }
+                }
+
+                classificationDetails(record)
+                Divider()
 
                 itemSection(title: "AI Access") {
                     let aiLevel = record.effectivePermissions.aiAccess
@@ -662,26 +654,28 @@ struct SearchVaultView: View {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(aiAccessTitle(aiLevel))
                                 .font(.callout.weight(.medium))
-                            Text(aiAccessDetail(aiLevel))
+                            Text(model.serverEnabled
+                                 ? "Server metadata sharing is managed in the editor. MCP only uses the local vault."
+                                 : record.effectivePermissions.requireReauth
+                                     ? "Device verification prevents MCP clipboard access."
+                                     : aiAccessDetail(aiLevel))
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
                         Spacer()
-                        Menu {
-                            Button("Deny") {
-                                model.setAIAccess(id: record.id, level: .none)
+                        if !model.serverEnabled {
+                            Menu {
+                                Button("Deny") { model.setAIAccess(id: record.id, level: .none) }
+                                Button("Metadata") { model.setAIAccess(id: record.id, level: .metadata) }
+                                if !record.effectivePermissions.requireReauth {
+                                    Button("Metadata + tools") { model.setAIAccess(id: record.id, level: .metadataAndTools) }
+                                }
+                            } label: {
+                                Text(aiAccessShortLabel(aiLevel))
                             }
-                            Button("Metadata") {
-                                model.setAIAccess(id: record.id, level: .metadata)
-                            }
-                            Button("Metadata + tools") {
-                                model.setAIAccess(id: record.id, level: .metadataAndTools)
-                            }
-                        } label: {
-                            Text(aiAccessShortLabel(aiLevel))
+                            .fixedSize()
+                            .accessibilityIdentifier("detail.aiToggle")
                         }
-                        .fixedSize()
-                        .accessibilityIdentifier("detail.aiToggle")
                     }
                 }
 
@@ -692,6 +686,20 @@ struct SearchVaultView: View {
                 }
 
                 Divider()
+
+                if record.effectivePermissions.readOnly {
+                    if model.serverEnabled {
+                        Text("Turn off read-only access in the server dashboard before editing.")
+                            .font(.callout)
+                    } else {
+                        Button("Review read-only lock", systemImage: "lock.open") {
+                            Task {
+                                guard await model.requestSecretUse(for: record, action: "review the read-only lock") else { return }
+                                model.beginEditing(record)
+                            }
+                        }
+                    }
+                }
 
                 Button("Delete record", role: .destructive) {
                     recordPendingDeletion = record
@@ -708,7 +716,7 @@ struct SearchVaultView: View {
                 ) {
                     Button("Delete", role: .destructive) {
                         if let id = recordPendingDeletion?.id {
-                            model.deleteRecord(id: id)
+                            Task { await model.deleteConfirmedRecord(id: id) }
                         }
                         recordPendingDeletion = nil
                     }
@@ -716,7 +724,7 @@ struct SearchVaultView: View {
                         recordPendingDeletion = nil
                     }
                 } message: {
-                    Text("This removes the record from this Mac. Records already saved on a server are not affected in this beta.")
+                    Text(model.deletionNotice)
                 }
             } else {
                 VStack(alignment: .leading, spacing: 8) {
@@ -737,7 +745,7 @@ struct SearchVaultView: View {
             .fill(AppTheme.controlBackground(colorScheme).opacity(0.84))
             .overlay {
                 RoundedRectangle(cornerRadius: 24, style: .continuous)
-                    .strokeBorder(Color.white.opacity(0.35), lineWidth: 1)
+                    .strokeBorder(AppTheme.border(colorScheme), lineWidth: 1)
             }
     }
 
@@ -768,12 +776,23 @@ struct SearchVaultView: View {
     private func detailRow(_ key: String, _ value: String, monospaced: Bool = false) -> some View {
         HStack(alignment: .top, spacing: 18) {
             Text(key)
-                .font(.caption.weight(.semibold))
-                .frame(width: 100, alignment: .leading)
+                .font(.callout)
+                #if os(macOS)
+                .frame(width: 112, alignment: .leading)
+                #else
+                .frame(maxWidth: 84, alignment: .leading)
+                #endif
                 .foregroundStyle(.secondary)
-            if monospaced {
+            if monospaced && value == SecretBoxAppModel.secretMask {
                 Text(value)
                     .font(.system(.body, design: .monospaced))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.6)
+                    .accessibilityLabel("Concealed")
+            } else if monospaced {
+                Text(value)
+                    .font(.system(.body, design: .monospaced))
+                    .privacySensitive()
                     .textSelection(.enabled)
             } else {
                 Text(value)
@@ -791,18 +810,43 @@ struct SearchVaultView: View {
         let revealed = model.isSecretRevealed(record, key: key)
         return HStack(alignment: .firstTextBaseline, spacing: 12) {
             detailRow(label, model.displayedSecret(record, key: key, value: value), monospaced: true)
-            Button(revealed ? "Hide" : "Show") {
-                Task {
-                    await model.toggleSecretReveal(record, key: key, label: label)
+            if !record.effectivePermissions.hideSecret {
+                Button(revealed ? "Hide" : "Show") {
+                    Task { await model.toggleSecretReveal(record, key: key, label: label) }
                 }
+                .buttonStyle(.bordered)
+                .accessibilityIdentifier("detail.reveal.\(key)")
             }
-            .buttonStyle(.bordered)
-            .accessibilityIdentifier("detail.reveal.\(key)")
         }
     }
 
-    private var detailSuppressedFieldKeys: Set<String> {
-        ["label", "service", "env", "region", "provider", "scope", "project", "account", "topic", "bucket", "database", "host", "url", "endpoint", "brokers", "mechanism", "access_key", "vhost"]
+    @ViewBuilder
+    private func classificationDetails(_ record: VaultRecord) -> some View {
+        let schema = clusterSchemaRows(for: record)
+        let context = signalRows(for: record)
+        if !schema.isEmpty || !context.isEmpty {
+            DisclosureGroup("Classification details") {
+                VStack(alignment: .leading, spacing: 12) {
+                    if !schema.isEmpty {
+                        itemSection(title: "Cluster") {
+                            ForEach(schema, id: \.key) { row in
+                                detailRow(row.label, row.value)
+                            }
+                        }
+                    }
+                    if !context.isEmpty {
+                        itemSection(title: "Detected context") {
+                            ForEach(context, id: \.key) { row in
+                                detailRow(row.label, row.value)
+                            }
+                        }
+                    }
+                }
+                .padding(.top, 8)
+            }
+            .font(.callout)
+            .id(record.id)
+        }
     }
 
     private func aiAccessTitle(_ level: AIAccessLevel) -> String {
@@ -845,14 +889,7 @@ struct SearchVaultView: View {
         if let summary = signalSummary(for: record) {
             return summary
         }
-        return record.description
-    }
-
-    private func detailDescription(for record: VaultRecord) -> String {
-        if let summary = signalSummary(for: record) {
-            return summary
-        }
-        return record.description
+        return record.notesForDisplay
     }
 
     private func signalSummary(for record: VaultRecord) -> String? {
@@ -907,7 +944,8 @@ struct SearchVaultView: View {
     }
 
     private func displayTags(for record: VaultRecord) -> [String] {
-        if let signals = record.signals, !signals.isEmpty {
+        let signals = record.visibleSignals
+        if !signals.isEmpty {
             return Array(prioritizedSignals(for: signals).compactMap(renderedSignalTag).prefix(4))
         }
         return Array(record.tags.prefix(4))
@@ -922,19 +960,7 @@ struct SearchVaultView: View {
     }
 
     private func preferredValue(for record: VaultRecord, names: [String]) -> String? {
-        if let signals = record.signals {
-            for name in names {
-                if let signal = signals.first(where: { $0.name == name }) {
-                    return signal.value
-                }
-            }
-        }
-        for name in names {
-            if let value = record.fieldMap[name] {
-                return value
-            }
-        }
-        return nil
+        record.visibleValue(for: names)
     }
 
     private func prioritizedSignals(for signals: [VaultSignal]) -> [VaultSignal] {
@@ -988,87 +1014,80 @@ private struct FlowTagRow: View {
     let tags: [String]
 
     var body: some View {
-        HStack(spacing: 8) {
-            ForEach(tags, id: \.self) { tag in
-                Text(tag)
-                    .font(.caption.weight(.medium))
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(Color.accentColor.opacity(0.12), in: Capsule())
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(Array(tags.enumerated()), id: \.offset) { _, tag in
+                    Text(tag)
+                        .font(.caption.weight(.medium))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(Color.accentColor.opacity(0.12), in: Capsule())
+                }
             }
         }
+        .fixedSize(horizontal: false, vertical: true)
     }
 }
 
-/// Production wrapper: ticks once per second and renders the deterministic
-/// single-frame `TOTPCodeView` with the timeline's date. A `referenceDate`
-/// pins a single frame (SwiftUI previews, snapshot baselines).
-struct TOTPLiveCodeSection: View {
-    let secret: TOTPSecret
-    var masked: Bool = false
-    var referenceDate: Date? = nil
-    var onCopy: (String) -> Void
-
-    var body: some View {
-        if let referenceDate {
-            TOTPCodeView(secret: secret, date: referenceDate, masked: masked, onCopy: onCopy)
-        } else {
-            TimelineView(.periodic(from: .now, by: 1)) { context in
-                TOTPCodeView(secret: secret, date: context.date, masked: masked, onCopy: onCopy)
-            }
-        }
-    }
-}
-
-/// Bitwarden-style live verification code: the current digits plus a
-/// countdown ring that doubles as the copy button. Renders a single
-/// deterministic frame for a given `date` — snapshot tests pass a fixed one.
+/// Keep the button outside the ticking content so a timer update during
+/// a press cannot replace its action. Snapshots supply a fixed date.
 struct TOTPCodeView: View {
     let secret: TOTPSecret
-    let date: Date
+    var date: Date? = nil
     var masked: Bool = false
-    var onCopy: (String) -> Void
+    var onCopy: () -> Void
 
     var body: some View {
-        let code = TOTPEngine.code(for: secret, at: date) ?? String(repeating: "–", count: secret.digits)
-        let remaining = TOTPEngine.secondsRemaining(period: secret.period, at: date)
-        let progress = Double(remaining) / Double(max(1, secret.period))
-        let urgent = remaining <= 5
-
         HStack(spacing: 16) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(formattedCode(code))
-                    .font(.system(size: 28, weight: .semibold, design: .monospaced))
-                    .kerning(3)
-                    .foregroundStyle(masked ? Color.secondary : Color.primary)
-                    .accessibilityIdentifier("detail.totpCode")
-                Text(codeSubtitle(remaining: remaining))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+            ticking { now in
+                let code = masked ? nil : TOTPEngine.code(for: secret, at: now)
+                let remaining = TOTPEngine.secondsRemaining(period: secret.period, at: now)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(formattedCode(code ?? String(repeating: "–", count: min(8, max(6, secret.digits)))))
+                        .font(.system(size: 28, weight: .semibold, design: .monospaced))
+                        .kerning(3)
+                        .foregroundStyle(masked ? Color.secondary : Color.primary)
+                        .privacySensitive()
+                        .accessibilityIdentifier("detail.totpCode")
+                    Text(codeSubtitle(remaining: remaining))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
-
             Spacer()
-
-            Button {
-                onCopy(code)
-            } label: {
+            Button(action: onCopy) {
                 ZStack {
-                    Circle()
-                        .trim(from: 0, to: CGFloat(progress))
-                        .stroke(urgent ? Color.red : AppTheme.brand,
-                                style: StrokeStyle(lineWidth: 3, lineCap: .round))
-                        .rotationEffect(.degrees(-90))
+                    ticking { now in
+                        let remaining = TOTPEngine.secondsRemaining(period: secret.period, at: now)
+                        Circle()
+                            .trim(from: 0, to: CGFloat(remaining) / CGFloat(max(1, secret.period)))
+                            .stroke(remaining <= 5 ? Color.red : AppTheme.brand,
+                                    style: StrokeStyle(lineWidth: 3, lineCap: .round))
+                            .rotationEffect(.degrees(-90))
+                            .animation(.linear(duration: 1), value: remaining)
+                    }
+                    .allowsHitTesting(false)
                     Image(systemName: "doc.on.doc")
                         .font(.system(size: 15, weight: .semibold))
                 }
                 .frame(width: 44, height: 44)
-                .contentShape(Circle())
+                .contentShape(.rect)
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Copy verification code")
             .accessibilityIdentifier("detail.totpCopy")
         }
-        .animation(.linear(duration: 1), value: remaining)
+    }
+
+    @ViewBuilder
+    private func ticking<Content: View>(@ViewBuilder content: @escaping (Date) -> Content) -> some View {
+        if let date {
+            content(date)
+        } else {
+            TimelineView(.periodic(from: .now, by: 1)) { context in
+                content(context.date)
+            }
+        }
     }
 
     /// "123 456" — split the digits in the middle for readability.

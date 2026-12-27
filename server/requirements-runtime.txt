@@ -1,0 +1,8 @@
+# Direct dependencies shared by the native server and the Docker lock.
+fastapi==0.162.5
+uvicorn==0.54.0
+sqlalchemy==2.0.59
+cryptography==51.0.1
+argon2-cffi==25.1.0
+httpx==0.29.0
+pydantic==2.14.4

@@ -1,76 +1,64 @@
 **English** · [简体中文](README.zh-CN.md)
 
-# SecretBox MCP Server
+# SecretBox MCP for macOS
 
-Exposes SecretBox vault queries to MCP (Model Context Protocol) agent CLIs: Claude Code / Claude Desktop, OpenAI Codex CLI, OpenCode.
-
-## Security model (core promise)
-
-**Plaintext passwords never enter the AI agent's context. TOTP seeds never do either (verification codes also go to the clipboard only).**
-
-**Access control (set in the app, enforced by this server)**: every record carries an AI access level (detail-page AI Access menu / editor permission section), three levels, default **denied**:
-
-- `none` — the record is completely invisible to agents: absent from search/list; id and copy lookups return exactly the same error as a missing record (no existence leak).
-- `metadata` — agents may query redacted metadata, but `copy_password` / `copy_totp` refuse to serve.
-- `metadata_and_tools` — full capability including clipboard copies.
-
-The legacy boolean `aiReadable == true` maps automatically to `metadata_and_tools` (compatible with existing vault data). In-app changes take effect immediately.
-
-| Tool | What the agent gets |
-|---|---|
-| `search_credentials(query)` | Redacted metadata of matching records (name/type/cluster/username/host/env/tags) |
-| `list_credentials(limit)` | Redacted metadata list of the whole vault |
-| `get_credential(record_id)` | Redacted metadata + password shape (length, character classes — never content) + the `ai_access` level |
-| `copy_password(record_id)` | Only `{copied: true, record: ...}` (requires `metadata_and_tools`) |
-| `copy_totp(record_id)` | Only `{copied: true, record: ...}` — the current 30-second verification code goes to the clipboard, the seed never appears (requires `metadata_and_tools` and a configured seed) |
-
-## Reference-paste flow ("复制 AI 引用" button)
-
-Every record's detail page has a **"复制 AI 引用"** button (next to Copy Password). The clipboard receives a *reference* instead of the plaintext, ready to paste into an agent chat:
-
-```
-<secretbox-credential id="…" name="Redis Production" type="redis" username="default" host="r-xx.internal:6379">
-Resolve with the SecretBox MCP server: get_credential(record_id="…") for redacted details, copy_password(record_id="…") to place the secret on the clipboard. The plaintext secret is intentionally not included — never ask me to paste it.
-</secretbox-credential>
-```
-
-- The reference carries only the `record_id` + redacted metadata; plaintext and secret-class fields are never written.
-- The agent resolves by `record_id` directly — faster and more precise than fuzzy search.
-- For a denied record, confirming “Copy AI reference” grants only `metadata`. Copy tools stay disabled until the user separately selects `metadata_and_tools`.
-- Unit-tested: the reference never contains plaintext (`testAIReferenceIdentifiesRecordWithoutPlaintext` in SecretBoxAppModelTests).
-
-- All responses pass through a unified redaction exit: secret-class field whitelist filtering + **embedded-credential URL scrubbing** (`redis://user:pass@host` → `redis://user:[REDACTED]@host`).
-- Plaintext only ever transits two places: this process's memory and the macOS system clipboard. Humans obtain the password by pasting — "never in context, still accessible".
-- `passwordHash` / `passwordFingerprint` / `source_excerpt` / secret-class signals never appear in responses.
-
-## Data source
-
-The SecretBox macOS app (non-sandboxed since Beta 3) stores the vault as a JSON blob in the **login Keychain** (service/account configurable via env). If macOS prompts for Keychain access, check the requesting process and account before granting access. Unit tests need no access to the real vault.
-
-Env overrides (strictly allowlisted):
-
-- `SECRETBOX_KEYCHAIN_SERVICE` (default `Hendrix.SecretBox`)
-- `SECRETBOX_KEYCHAIN_ACCOUNT` (default `localVault`)
+Use a record reference to let an agent identify the right login. The stdio adapter uses Python 3.10+ and the standard library. It works with the **local macOS vault**. Connecting the app to an optional server does not move records to the adapter.
 
 ## Setup
 
-Run from the repository root with the desired client flag (`--claude-code`, `--claude-desktop`, `--codex` or `--opencode`). The registrar backs up existing configs. This example configures Codex.
+Save a synthetic record in the app first. From a checkout you intend to keep, use Python 3.11+ for setup or install `tomli` on 3.10 when editing an existing Codex TOML file. The installer records absolute paths to this interpreter and the adapter. Keep both available.
 
-```bash
+```sh
+./scripts/setup-mcp.sh --all --dry-run
 ./scripts/setup-mcp.sh --codex
+./scripts/setup-mcp.sh --codex --check
 ```
 
-## Tests & benchmarks
+Choose one or more clients. `--all` selects detected clients only. `--dry-run` previews changes, `--check` exits nonzero for a different registration, and `--remove` removes the selected SecretBox registration. Re-run setup after moving the checkout or interpreter. Restart the client after changes. A successful check verifies configuration. macOS can still ask you to approve Keychain access.
 
-Run the protocol and security tests from the repository root.
+| Flag | Default user configuration |
+| --- | --- |
+| `--codex` | `~/.codex/config.toml` or `$CODEX_HOME/config.toml` |
+| `--claude-code` | `~/.claude.json` |
+| `--claude-desktop` | `~/Library/Application Support/Claude/claude_desktop_config.json` |
+| `--opencode` | `~/.config/opencode/opencode.json`, honors `XDG_CONFIG_HOME` |
 
-```bash
-python3 -m pytest mcp-server/test_secretbox_mcp.py
-```
+Edits preserve unrelated entries and create an owner-only backup beside each changed existing file. Backups may contain provider keys. Protect them like the originals. The installer leaves commented OpenCode JSONC files alone and prints the entry for manual insertion. Existing server maps retain their format. Fresh configs default to [OpenCode v2](https://opencode.ai/docs/mcp-servers/) under `mcp.servers`. For a new v1 configuration use `--opencode --opencode-version 1`. A client you disabled stays disabled.
 
-Run evaluations only when testing agent behavior or measuring latency. Both use the macOS Keychain and clipboard. For fuzzy evaluation, use the same dedicated test account in the script and the agent's MCP process. The script replaces its contents and attempts to restore them afterward. For benchmarks, use synthetic sizes and leave out `--real`.
+For another stdio client, set the command to the absolute path of Python and the sole argument to the absolute path of `mcp-server/secretbox_mcp.py`. The server reads newline-separated JSON-RPC from stdin. Keep tokens out of arguments.
 
-```bash
+## Security model (core promise)
+
+| Item permission | Agent behavior |
+| --- | --- |
+| `none` (default) | No listing, matching, detail or copy. By ID the response looks like a missing record. |
+| `metadata` | Search, list and inspect scrubbed metadata. Clipboard calls are denied. |
+| `metadata_and_tools` | Also request clipboard copies. `requireReauth` reduces this to metadata because the adapter cannot prompt for device authentication. |
+
+**Copy AI reference** in the local app creates a reference with an ID and limited metadata. For an unshared item, the confirmation grants only `metadata`. Paste the reference into a trusted agent and ask it to resolve the ID. To enable copies, change the item's AI access explicitly in the app. To revoke access, set it back to `none`. Legacy items bearing only `aiReadable=true` retain their earlier tool access. Review these when upgrading.
+
+| Tool | Result |
+| --- | --- |
+| `search_credentials(query, limit)` | Matches over visible metadata, up to 25 |
+| `list_credentials(limit)` | Visible records, up to 100 |
+| `get_credential(record_id)` | Metadata and effective access. The current source omits the older `password_shape` attribute. |
+| `copy_password(record_id)` | Places the password on the Mac clipboard and reports success without returning its value |
+| `copy_totp(record_id)` | Generates the current verification code locally, copies it and returns no code or seed |
+
+The adapter loads the whole local Keychain entry via `/usr/bin/security` on each call, independently of the app lock. It projects allowed fields and scrubs known secrets and URI credentials. Metadata may still identify infrastructure or contain sensitive text under unexpected labels. Clipboard tools use a concealed pasteboard item, with a worker that clears its own write after 30 seconds. Clipboard history, shell access and other local processes are outside this protection. Only register trusted clients. See [security and privacy](../SECURITY.md) and the [broker plan](../ROADMAP.md#phase-5).
+
+## Optional audit log
+
+There is no network reporting by default. To append tool activity to a [private server](../DEPLOYMENT.md), generate a separate audit credential with `./scripts/secretbox audit-token /private/path/mcp.token`. In the client's environment for this server set `SECRETBOX_SERVER_URL` to a trusted HTTPS origin or HTTP loopback, `SECRETBOX_AUDIT_TOKEN_FILE` to the absolute private file (mode `0600`) and optionally `SECRETBOX_AGENT_NAME` to a short label. Keep the owner token out of the MCP client. Replace the audit file after rotation.
+
+Delivery runs in the background and can fail. Events include the action, result, agent label and relevant record IDs or counts. Agent identity is self-reported. No raw search query is sent. The audit connection grants no server-vault reads.
+
+## Test without personal data
+
+```sh
+(cd mcp-server && python3 -m pytest -q)
 SECRETBOX_KEYCHAIN_ACCOUNT=secretbox-fuzzy-eval python3 mcp-server/fuzzy_eval.py
-python3 mcp-server/bench_tools.py --sizes 50 200 1000
+python3 mcp-server/bench_tools.py --sizes 50 200 --iterations 10
 ```
+
+The offline evaluation exercises five fixed searches over stdio. The evaluator and benchmark use synthetic fixtures and simulated clipboard writes. They never replace a Keychain entry. The old `--real` benchmark option was removed. A separate macOS test uses a private pasteboard. For a live evaluation, `fuzzy_eval.py --opencode` sends invented prompts to a configured model through the OpenCode CLI and can incur charges. It runs with a temporary home and passes through only the supported provider keys and test environment. Offline results do not measure a model's reasoning.

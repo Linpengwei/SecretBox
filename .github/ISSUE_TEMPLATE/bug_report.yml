@@ -1,0 +1,45 @@
+name: Bug report · 缺陷报告
+description: Reproduce a problem with synthetic data. 用虚构数据复现问题。
+title: "[Bug] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This form is public. For security concerns follow [SECURITY.md](https://github.com/Linpengwei/SecretBox/blob/main/SECURITY.md).
+        Never attach real records, tokens, databases, recovery files, clipboard contents or raw logs.
+        此表单公开。安全问题请看[安全指引](https://github.com/Linpengwei/SecretBox/blob/main/SECURITY.zh-CN.md)。请勿附上真实条目、令牌、数据库、恢复文件、剪贴板内容或原始日志。
+  - type: dropdown
+    id: area
+    attributes:
+      label: Component · 组件
+      options:
+        - macOS
+        - iOS
+        - Server API
+        - Dashboard
+        - Install or restore
+        - MCP
+        - Documentation
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version or commit and platform · 版本或提交及运行环境
+      placeholder: "Commit, OS, Xcode / Python / Docker Compose version"
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps using fake data · 使用虚构数据的复现步骤
+      description: Indicate local or server vault. 请注明本地库或服务器库。
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: Expected and actual behavior · 预期与实际表现
+    validations:
+      required: true

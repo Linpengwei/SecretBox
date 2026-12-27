@@ -4,14 +4,18 @@ struct VaultItemEditorView: View {
     @ObservedObject var model: SecretBoxAppModel
     @Environment(\.colorScheme) private var colorScheme
     @State private var showDeleteConfirmation = false
+    @State private var manualEntry = false
+    @State private var saveError: String?
     @State private var previewFieldsExpanded = false
+    @State private var showOriginal = false
+    @FocusState private var editingOriginal: Bool
     #if os(iOS)
     @State private var showTOTPScanner = false
     #endif
 
     var body: some View {
         Group {
-            if model.isEditingRecord {
+            if model.isEditingRecord || manualEntry {
                 editBody
             } else {
                 captureBody
@@ -23,6 +27,27 @@ struct VaultItemEditorView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         #endif
         .background(AppTheme.pageBackground(colorScheme))
+        .interactiveDismissDisabled(model.isWorking)
+        .disabled(model.isWorking)
+        .autocorrectionDisabled()
+        #if os(iOS)
+        .textInputAutocapitalization(.never)
+        #endif
+        .alert("Couldn’t save", isPresented: Binding(
+            get: { saveError != nil }, set: { if !$0 { saveError = nil } }
+        )) {
+            Button("OK") { saveError = nil }
+        } message: {
+            Text(saveError ?? "")
+        }
+    }
+
+    private func submit(capture: Bool) {
+        Task {
+            if capture { await model.saveFromPastedText() }
+            else { await model.saveRecord(manualTemplate: manualEntry ? model.selectedTypeID : nil) }
+            if model.editorPresented { saveError = model.statusMessage }
+        }
     }
 
     private var captureBody: some View {
@@ -32,33 +57,24 @@ struct VaultItemEditorView: View {
                     VStack(alignment: .leading, spacing: 4) {
                         Text("Quick Capture")
                             .font(.title2.weight(.semibold))
-                        Text("Paste loose text. SecretBox will organize it using internal templates and clustering.")
+                        Text(model.serverEnabled
+                            ? "Saving to \(model.serverURL). Paste a credential to preview its fields."
+                            : "Saving on this device. Paste a credential to preview its fields.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
 
-                    ZStack(alignment: .topLeading) {
-                        TextEditor(text: $model.pastedText)
-                            .font(.body)
-                            .padding(8)
-                            .scrollContentBackground(.hidden)
-                            .background(AppTheme.controlBackground(colorScheme), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-                            .accessibilityIdentifier("capture.paste")
-
-                        if model.pastedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                            Text("Paste passwords, connection strings, account snippets, or any unstructured text here")
-                                .font(.body)
-                                .foregroundStyle(.secondary)
-                                .padding(.top, 20)
-                                .padding(.leading, 20)
-                                .allowsHitTesting(false)
+                    let preview = model.pastedSecretPreview
+                    if preview?.hasSecret != true && preview?.hasTOTP != true {
+                        Button("Enter manually", systemImage: "square.and.pencil") {
+                            model.selectType("account")
+                            model.recordTitle = ""
+                            manualEntry = true
                         }
+                        .accessibilityIdentifier("capture.manual")
                     }
-                    #if os(macOS)
-                    .frame(minHeight: 220)
-                    #else
-                    .frame(minHeight: 150)
-                    #endif
+
+                    pasteInput
 
                     // Least privilege: opening a record to AI *reading* grants
                     // metadata only. Clipboard tools for agents are a separate,
@@ -67,16 +83,23 @@ struct VaultItemEditorView: View {
                         get: { model.recordPermissions.aiAccess != .none },
                         set: { model.recordPermissions.aiAccess = $0 ? .metadata : .none }
                     )) {
-                        Text("Open to AI reading")
+                        Text(model.serverEnabled ? "Allow provider metadata" : "Open to AI reading")
                             .font(.callout.weight(.medium))
-                        Text("Once enabled, the MCP agent (Claude Code / OpenCode / Codex) can look up this record's redacted metadata. It cannot copy the password. Disabled by default.")
+                        Text(model.serverEnabled
+                             ? "Metadata may be sent to the configured AI provider if you also enable AI in Settings."
+                             : "MCP can look up this record’s redacted metadata. Clipboard tools stay disabled.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
                     .toggleStyle(.switch)
                     .accessibilityIdentifier("capture.aiReadable")
 
-                    if let preview = model.pastedSecretPreview {
+                    if let preview {
+                        if !preview.hasSecret && !preview.hasTOTP {
+                            Text("No password or setup key detected. Add a password= label or enter the item manually.")
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                        }
                         previewCard(preview)
                             .accessibilityIdentifier("capture.preview")
                     }
@@ -95,7 +118,7 @@ struct VaultItemEditorView: View {
                 .keyboardShortcut(.cancelAction)
 
                 Button("Save capture") {
-                    Task { await model.saveFromPastedText() }
+                    submit(capture: true)
                 }
                 .buttonStyle(.borderedProminent)
                 .keyboardShortcut(.defaultAction)
@@ -107,14 +130,71 @@ struct VaultItemEditorView: View {
         }
     }
 
+    @ViewBuilder
+    private var pasteInput: some View {
+        if model.pastedText.isEmpty || editingOriginal || showOriginal {
+            VStack(alignment: .trailing, spacing: 6) {
+                // Keep the action above the editor on compact displays.
+                // A software keyboard can cover controls below a long paste.
+                HStack {
+                    Text("Original text")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Hide original", systemImage: "eye.slash") {
+                        PlatformKeyboard.resignActiveResponder()
+                        editingOriginal = false
+                        showOriginal = false
+                    }
+                    .buttonStyle(.bordered)
+                    .accessibilityIdentifier("capture.hide")
+                    .disabled(model.pastedText.isEmpty)
+                }
+                TextEditor(text: $model.pastedText)
+                    .focused($editingOriginal)
+                    .onAppear { if showOriginal { editingOriginal = true } }
+                    .onChange(of: editingOriginal) { _, isEditing in
+                        if !isEditing { showOriginal = false }
+                    }
+                    .scrollContentBackground(.hidden)
+                    .frame(minHeight: 120)
+                    .padding(10)
+                    .background(AppTheme.controlBackground(colorScheme), in: .rect(cornerRadius: 12))
+                    .overlay(RoundedRectangle(cornerRadius: 12).stroke(AppTheme.border(colorScheme)))
+                    .overlay(alignment: .topLeading) {
+                        if model.pastedText.isEmpty {
+                            Text("Paste a password, connection string or sign-in details")
+                                .foregroundStyle(.secondary)
+                                .padding(15)
+                                .allowsHitTesting(false)
+                        }
+                    }
+                    .privacySensitive()
+                    .accessibilityLabel("Original text")
+                    .accessibilityIdentifier("capture.paste")
+            }
+        } else {
+            HStack {
+                Label("Original text hidden", systemImage: "eye.slash")
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button("Show and edit") { showOriginal = true }
+                    .buttonStyle(.bordered)
+                    .accessibilityIdentifier("capture.show")
+            }
+            .padding()
+            .background(AppTheme.controlBackground(colorScheme), in: .rect(cornerRadius: 12))
+        }
+    }
+
     private var editBody: some View {
         ScrollViewReader { scrollProxy in
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("Edit Item")
+                        Text(manualEntry ? "New item" : "Edit Item")
                             .font(.title2.weight(.semibold))
-                        Text("Update the saved details when parsing needs a manual correction.")
+                        Text(model.serverEnabled ? "Saving to \(model.serverURL)" : "Saving on this device")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -123,15 +203,24 @@ struct VaultItemEditorView: View {
                         editingContextCard
                     }
 
+                    if manualEntry {
+                        Picker("Template", selection: Binding(
+                            get: { model.selectedTypeID }, set: { model.selectType($0) }
+                        )) {
+                            ForEach(SecretBoxAppModel.supportedTypes, id: \.id) { Text($0.title).tag($0.id) }
+                        }
+                    }
                     identityFields
 
                     ForEach(model.editingFieldGroups, id: \.title) { group in
                         fieldSection(group)
                     }
 
-                    TextField("Description or note", text: $model.recordNote, axis: .vertical)
-                        .textFieldStyle(.roundedBorder)
-                        .accessibilityIdentifier("entry.note")
+                    labeledField("Notes") {
+                        TextField("Description or note", text: $model.recordNote, axis: .vertical)
+                            .textFieldStyle(.roundedBorder)
+                            .accessibilityIdentifier("entry.note")
+                    }
 
                     totpSection
                         .id("totp")
@@ -164,11 +253,11 @@ struct VaultItemEditorView: View {
                         titleVisibility: .visible
                     ) {
                         Button("Delete", role: .destructive) {
-                            model.deleteRecord(id: editingID)
+                            Task { await model.deleteConfirmedRecord(id: editingID) }
                         }
                         Button("Cancel", role: .cancel) {}
                     } message: {
-                        Text("This removes the record from this Mac. Records already saved on a server are not affected in this beta.")
+                        Text(model.deletionNotice)
                     }
                 }
 
@@ -179,8 +268,8 @@ struct VaultItemEditorView: View {
                 }
                 .keyboardShortcut(.cancelAction)
 
-                Button("Update item") {
-                    Task { await model.saveRecord() }
+                Button(manualEntry ? "Save item" : "Update item") {
+                    submit(capture: false)
                 }
                 .buttonStyle(.borderedProminent)
                 .keyboardShortcut(.defaultAction)
@@ -192,31 +281,39 @@ struct VaultItemEditorView: View {
         }
     }
 
-    /// Title / username / password share one row where width allows and
-    /// stack on compact widths (iPhone portrait) so no field collapses.
-    @ViewBuilder
-    private var identityFields: some View {
-        #if os(macOS)
-        HStack(alignment: .top, spacing: 12) {
-            titleField
-            usernameField
-            passwordField
+    private func labeledField<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .accessibilityHidden(true)
+            content()
         }
-        #else
-        VStack(alignment: .leading, spacing: 12) {
-            titleField
-            HStack(alignment: .top, spacing: 12) {
-                usernameField
+    }
+
+    private var identityFields: some View {
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: 220), spacing: 12)], alignment: .leading, spacing: 12) {
+            labeledField("Item title") { titleField }
+            // An existing concealed username is editable only in its secure field.
+            if !model.isFieldHidden("username") {
+                labeledField("Username") { usernameField }
+            }
+            labeledField("Password") {
                 passwordField
+                if model.willRemovePassword {
+                    Text("Saving removes the password and keeps two-step verification.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .accessibilityIdentifier("entry.passwordRemoval")
+                }
             }
         }
-        #endif
     }
 
     private var editingContextCard: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Text("Detected Context")
+                Text("Classification")
                     .font(.headline)
                 Spacer()
                 if let summary = model.editingClusterSummary {
@@ -273,7 +370,7 @@ struct VaultItemEditorView: View {
             }
 
             if preview.hasTOTP {
-                Label("Two-step verification detected: the otpauth:// seed becomes this item's code source", systemImage: "timer.badge.checkmark")
+                Label("A setup link was detected. This device will generate verification codes.", systemImage: "timer")
                     .font(.caption.weight(.medium))
                     .foregroundStyle(AppTheme.brand)
             }
@@ -335,9 +432,19 @@ struct VaultItemEditorView: View {
     }
 
     private var passwordField: some View {
-        SecureField("Password", text: $model.recordPassword)
-            .textFieldStyle(.roundedBorder)
-            .accessibilityIdentifier("entry.password")
+        HStack(spacing: 6) {
+            SecureField("Password", text: $model.recordPassword)
+                .textFieldStyle(.roundedBorder)
+                .accessibilityIdentifier("entry.password")
+            if model.recordPassword.isEmpty {
+                Button("Generate password", systemImage: "dice") {
+                    model.recordPassword = PasswordGenerator.generate()
+                }
+                .labelStyle(.iconOnly)
+                .help("Generate a 24-character password on this device")
+                .accessibilityIdentifier("entry.generate")
+            }
+        }
     }
 
     private func fieldSection(_ group: (title: String, keys: [String])) -> some View {
@@ -348,18 +455,29 @@ struct VaultItemEditorView: View {
 
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 200), spacing: 12)], spacing: 12) {
                 ForEach(group.keys, id: \.self) { key in
-                    if model.isFieldHidden(key) {
-                        SecureField(model.humanizedFieldName(key), text: Binding(
-                            get: { model.recordFields[key, default: ""] },
-                            set: { model.updateField(key, value: $0) }
-                        ))
-                        .textFieldStyle(.roundedBorder)
-                    } else {
-                        TextField(model.humanizedFieldName(key), text: Binding(
-                            get: { model.recordFields[key, default: ""] },
-                            set: { model.updateField(key, value: $0) }
-                        ))
-                        .textFieldStyle(.roundedBorder)
+                    let label = model.humanizedFieldName(key)
+                    let value = Binding(
+                        get: { model.recordFields[key, default: ""] },
+                        set: { model.updateField(key, value: $0) }
+                    )
+                    labeledField(label) {
+                        if model.isFieldHidden(key) {
+                            SecureField(label, text: value)
+                                .textFieldStyle(.roundedBorder)
+                                .accessibilityIdentifier("entry.hidden.\(key)")
+                        } else {
+                            HStack(spacing: 6) {
+                                TextField(label, text: value)
+                                    .textFieldStyle(.roundedBorder)
+                                    .accessibilityIdentifier("entry.field.\(key)")
+                                Button("Conceal \(label)", systemImage: "eye.slash") {
+                                    model.concealField(key)
+                                }
+                                .labelStyle(.iconOnly)
+                                .help("Keep this value masked and out of shared metadata")
+                                .accessibilityIdentifier("entry.conceal.\(key)")
+                            }
+                        }
                     }
                 }
             }
@@ -394,12 +512,12 @@ struct VaultItemEditorView: View {
                 }
             } else if model.recordTOTPInput.isEmpty, let existing = model.recordExistingTOTP {
                 HStack(spacing: 12) {
-                    Image(systemName: "timer.badge.checkmark")
+                    Image(systemName: "timer")
                         .foregroundStyle(AppTheme.brand)
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Configured — rotates every \(existing.period)s")
                             .font(.callout.weight(.medium))
-                        Text("The seed is never shown again after saving; leave the field empty to keep it.")
+                        Text("The setup key stays hidden. Removing it stops code generation.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -411,7 +529,7 @@ struct VaultItemEditorView: View {
                 }
             } else {
                 HStack(spacing: 12) {
-                    TextField("Base32 seed or otpauth:// link", text: $model.recordTOTPInput, axis: .vertical)
+                    SecureField("Base32 seed or otpauth:// link", text: $model.recordTOTPInput)
                         .font(.system(.callout, design: .monospaced))
                         .textFieldStyle(.roundedBorder)
                         .lineLimit(1...3)
@@ -430,6 +548,7 @@ struct VaultItemEditorView: View {
                             model.recordTOTPInput = uri
                             showTOTPScanner = false
                         }
+                        .vaultPrivacy()
                     }
                     #endif
                 }
@@ -445,7 +564,7 @@ struct VaultItemEditorView: View {
                         .foregroundStyle(AppTheme.brand)
                         .accessibilityIdentifier("entry.totpParsed")
                 } else {
-                    Label("Unrecognized: needs a valid base32 seed or otpauth:// link", systemImage: "exclamationmark.triangle")
+                    Label("Enter a valid Base32 key or otpauth:// link", systemImage: "exclamationmark.triangle")
                         .font(.caption.weight(.medium))
                         .foregroundStyle(.red)
                         .accessibilityIdentifier("entry.totpInvalid")
@@ -479,7 +598,7 @@ struct VaultItemEditorView: View {
             Toggle(isOn: $model.recordPermissions.readOnly) {
                 Text("Read-only lock")
                     .font(.callout.weight(.medium))
-                Text("Locked items cannot be edited or deleted until unlocked here.")
+                Text(model.serverEnabled ? "Unlock read-only items in the server dashboard." : "Unlock here before editing or deleting this item.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -489,7 +608,7 @@ struct VaultItemEditorView: View {
             Toggle(isOn: $model.recordPermissions.hideSecret) {
                 Text("Hidden password")
                     .font(.callout.weight(.medium))
-                Text("Copyable but the plaintext is never displayed (Bitwarden-style).")
+                Text("Allow copying while keeping passwords and codes concealed.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -497,9 +616,9 @@ struct VaultItemEditorView: View {
             .accessibilityIdentifier("entry.permissionHideSecret")
 
             Toggle(isOn: $model.recordPermissions.requireReauth) {
-                Text("Biometric re-prompt")
+                Text("Verify identity again")
                     .font(.callout.weight(.medium))
-                Text("Touch ID / Face ID / device password is required before copying.")
+                Text("Require device verification to edit, reveal or copy. MCP clipboard tools will be unavailable.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -512,8 +631,11 @@ struct VaultItemEditorView: View {
                 Picker("AI access", selection: $model.recordPermissions.aiAccess) {
                     Text("Deny").tag(AIAccessLevel.none)
                     Text("Metadata").tag(AIAccessLevel.metadata)
-                    Text("Metadata + tools").tag(AIAccessLevel.metadataAndTools)
+                    if !model.serverEnabled || model.recordPermissions.aiAccess == .metadataAndTools {
+                        Text("Metadata + tools").tag(AIAccessLevel.metadataAndTools)
+                    }
                 }
+                .labelsHidden()
                 .pickerStyle(.segmented)
                 .accessibilityIdentifier("entry.aiAccess")
                 Text(aiAccessDescription)
@@ -526,11 +648,17 @@ struct VaultItemEditorView: View {
     }
 
     private var aiAccessDescription: String {
+        if model.serverEnabled {
+            return "Server AI can use permitted metadata when enabled. MCP only reads the local vault."
+        }
+        if model.recordPermissions.requireReauth && model.recordPermissions.aiAccess == .metadataAndTools {
+            return "Only metadata is available to agents while device verification is required."
+        }
         switch model.recordPermissions.aiAccess {
         case .none:
             return "The MCP agent cannot see this record at all (default)."
         case .metadata:
-            return "Agents can query redacted metadata; copy tools stay disabled."
+            return "Agents can query redacted metadata. Copy tools stay disabled."
         case .metadataAndTools:
             return "Agents can query metadata and copy passwords/codes via the clipboard."
         }

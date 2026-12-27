@@ -1,6 +1,21 @@
 **English** · [简体中文](BETA_NOTES.zh-CN.md)
 
-# SecretBox macOS Beta Notes
+# SecretBox upgrade notes
+
+## Current source, unreleased
+
+- **Mac and iPhone** now ask for device authentication to unlock the vault. You can now [back up the local vault](README.md#back-up-a-local-vault) and verify the file and key before replacing a working install. A local vault stays on its device. Switching to a server does not copy or synchronize items.
+- **Self-hosted installations** now require an owner token. Upgrade clients and servers together. Save a consistent snapshot and retain the original keys before starting. Previous Compose data needs an [explicit migration](DEPLOYMENT.md#migrate-an-older-server). An empty new vault may mean that the project or volume changed.
+- **Server APIs** move deleted items to Trash. Browse with `include_secrets: false` for search. For [structured updates](server/README.md#api), send `primary_secret` alone to rotate a password. Supplying `fields` replaces the complete list. Review existing AI grants. Model-assisted operations require both request and record opt-in. Removing a provider from the dashboard stops new requests. Revoke old keys at the provider too.
+- **MCP clients** should refresh their tool definitions. Password shape is no longer returned. Existing clipboard grants still need review, and reauthentication cannot be performed through the standalone adapter. Use a separate append-only token for optional [audit forwarding](mcp-server/README.md).
+
+See the [current guide](README.md) for setup and the [security policy](SECURITY.md) for limitations. Keep macOS security protections enabled.
+
+---
+
+## Historical macOS builds
+
+The sections below describe older instructions and results. They do not apply to a new installation.
 
 ## Capture engine update (2026-11-26, source only — no new beta artifact)
 

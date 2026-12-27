@@ -1,15 +1,10 @@
 #!/usr/bin/env python3
 """Latency benchmark for SecretBox MCP tools.
 
-Measures end-to-end JSON-RPC round-trip latency for every tool against a real
-server subprocess (real Keychain reads), plus an in-process breakdown showing
-where the time goes: `security` CLI spawn, the aiReadable filter, and
-redact+scrub — across synthetic vault sizes.
+Run the stdio subprocess on synthetic fixtures with a simulated clipboard.
+No Keychain reads, system clipboard writes or audit requests.
 
-Usage:
-  python3 mcp-server/bench_tools.py --real                 # bench real vault
-  python3 mcp-server/bench_tools.py --sizes 50 200 1000    # synthetic vaults
-  python3 mcp-server/bench_tools.py --real --sizes 200 --iterations 12
+Usage: python3 mcp-server/bench_tools.py --sizes 50 200 1000 --iterations 12
 """
 
 from __future__ import annotations
@@ -25,9 +20,6 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import secretbox_mcp as server  # noqa: E402
-
-BENCH_SERVICE = "secretbox-mcp-bench"
-BENCH_ACCOUNT = "localVault"
 
 
 def make_records(n: int) -> list[dict]:
@@ -61,28 +53,11 @@ def make_records(n: int) -> list[dict]:
     return records
 
 
-def keychain_write(records: list[dict]) -> None:
-    blob = json.dumps({"records": records})
-    subprocess.run(
-        ["security", "add-generic-password", "-s", BENCH_SERVICE,
-         "-a", BENCH_ACCOUNT, "-w", blob, "-U"],
-        check=True, capture_output=True,
-    )
-
-
-def keychain_delete() -> None:
-    subprocess.run(
-        ["security", "delete-generic-password", "-s", BENCH_SERVICE,
-         "-a", BENCH_ACCOUNT],
-        capture_output=True,
-    )
-
-
-def spawn_server(service: str):
-    env = dict(os.environ, SECRETBOX_KEYCHAIN_SERVICE=service)
+def spawn_server(size: int):
+    env = {name: value for name, value in os.environ.items() if name != "SECRETBOX_SERVER_URL"}
+    args = [__file__, "--worker", str(size)]
     return subprocess.Popen(
-        ["python3", str(Path(__file__).resolve().parent / "secretbox_mcp.py")],
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env,
+        [sys.executable, *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env,
     )
 
 
@@ -96,11 +71,6 @@ class Client:
             {"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n")
         self.proc.stdin.flush()
 
-    def call(self, name: str, args: dict):
-        return send(self.proc, {"jsonrpc": "2.0", "id": self.next_id,
-                                "method": "tools/call",
-                                "params": {"name": name, "arguments": args}})
-
 
 def send(proc, message) -> dict:
     proc.stdin.write(json.dumps(message) + "\n")
@@ -110,23 +80,23 @@ def send(proc, message) -> dict:
 
 def pick_shared_id(records: list[dict]) -> str | None:
     for record in records:
-        if record.get("aiReadable") is True and record.get("primarySecret"):
+        if server.ai_access_level(record) != "none":
             return record["id"]
     return None
 
 
 def bench_tool(client: Client, name: str, args: dict, iterations: int) -> dict:
     samples = []
-    for _ in range(iterations + 2):  # 2 warmup calls not recorded
+    for sample in range(iterations + 2):  # 2 warmup calls not recorded
         start = time.perf_counter()
         response = send(client.proc, {"jsonrpc": "2.0", "id": client.next_id,
                                       "method": "tools/call",
                                       "params": {"name": name, "arguments": args}})
         elapsed = (time.perf_counter() - start) * 1000
         client.next_id += 1
-        if _ >= 2:
-            if "error" in response:
-                raise RuntimeError(f"{name} errored: {response['error']}")
+        if sample >= 2:
+            if "error" in response or bool(response["result"].get("isError")) != (args.get("record_id") == "bench-not-found"):
+                raise RuntimeError(f"{name} returned an unexpected result")
             samples.append(elapsed)
     return {
         "tool": name,
@@ -147,17 +117,10 @@ def in_process_breakdown(records: list[dict]) -> dict:
             best = min(best, (time.perf_counter() - start) * 1000)
         return best
 
-    # security CLI read (the process spawn dominates)
-    start = time.perf_counter()
-    subprocess.run(["security", "find-generic-password", "-s", BENCH_SERVICE,
-                    "-a", BENCH_ACCOUNT, "-w"], capture_output=True, shell=False)
-    security_ms = (time.perf_counter() - start) * 1000
-
-    filter_ms = timed(lambda: [r for r in records if r.get("aiReadable") is True])
+    filter_ms = timed(lambda: [r for r in records if server.ai_access_level(r) != "none"])
     redact_ms = timed(lambda: [server.scrub(server.redact_record(r)) for r in records])
     return {
         "records": len(records),
-        "security_cli_ms": round(security_ms, 2),
         "ai_filter_ms": round(filter_ms, 3),
         "redact_scrub_ms": round(redact_ms, 3),
     }
@@ -170,62 +133,51 @@ def print_table(rows: list[dict]) -> None:
               f"{row['p95']:>8.1f} {row['max']:>8.1f}")
 
 
-def run_suite(service: str, records: list[dict], iterations: int, label: str) -> None:
-    keychain_write(records)
-    proc = spawn_server(service)
+def run_suite(records: list[dict], iterations: int) -> None:
+    label = "synthetic vault, simulated clipboard"
+    proc = spawn_server(len(records))
     try:
         client = Client(proc)
         shared_id = pick_shared_id(records)
         suites = [
             ("search_credentials", {"query": "bench-"}),
             ("list_credentials", {"limit": 100}),
-            ("get_credential", {"record_id": shared_id}),
-            ("copy_password", {"record_id": shared_id}),
-            ("get_credential(denied)", {"record_id": f"bench-{len(records)-1}"}),
+            ("get_credential(denied)", {"record_id": "bench-not-found"}),
         ]
+        if shared_id is not None:
+            suites.append(("get_credential", {"record_id": shared_id}))
+            suites.append(("copy_password", {"record_id": shared_id}))
         print(f"\n[{label}] vault={len(records)} records "
-              f"(shared={sum(1 for r in records if r.get('aiReadable') is True)}), "
+              f"(shared={sum(1 for r in records if server.ai_access_level(r) != 'none')}), "
               f"{iterations} iterations each")
         for name, args in suites:
             tool = name.split("(")[0]
             print_table([bench_tool(client, tool, args, iterations)])
     finally:
         proc.stdin.close()
-        proc.terminate()
+        proc.wait(timeout=5)
     print("  breakdown (in-process, best of 5):",
           json.dumps(in_process_breakdown(records)))
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--real", action="store_true", help="bench the real vault")
     parser.add_argument("--sizes", type=int, nargs="*", default=[],
                         help="synthetic vault sizes to bench")
     parser.add_argument("--iterations", type=int, default=10)
+    parser.add_argument("--worker", type=int, help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.worker is not None:
+        records = make_records(args.worker)
+        server.load_records = lambda: records
+        server.copy_concealed = lambda _: True
+        server.serve()
+        return 0
+    if args.iterations < 1 or any(size < 1 for size in args.sizes):
+        parser.error("Sizes and iterations must be positive")
 
-    if not args.real and not args.sizes:
-        args.sizes = [50, 200]
-
-    clipboard = subprocess.run(["pbpaste"], capture_output=True, text=True).stdout
-    try:
-        if args.real:
-            raw = subprocess.run(
-                ["security", "find-generic-password",
-                 "-s", server.keychain_service(), "-a", server.keychain_account(), "-w"],
-                capture_output=True, text=True)
-            blob = json.loads(raw.stdout)
-            records = blob.get("records", blob) if isinstance(blob, dict) else blob
-            run_suite(server.keychain_service(), records, args.iterations,
-                      "real vault")
-        for size in args.sizes:
-            keychain_delete()
-            run_suite(BENCH_SERVICE, make_records(size), args.iterations,
-                      "synthetic vault")
-    finally:
-        if args.sizes:
-            keychain_delete()
-        subprocess.run(["pbcopy"], input=clipboard, text=True)
+    for size in args.sizes or [50, 200]:
+        run_suite(make_records(size), args.iterations)
 
     print("\nmachine note: first call per server process includes Python start; "
           "warmup calls are excluded from samples.")

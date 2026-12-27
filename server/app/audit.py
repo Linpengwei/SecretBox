@@ -7,6 +7,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from .models import AuditEvent
+from .redaction import is_secret_key
 
 # Keys that must never be persisted inside an audit detail payload. Search
 # queries top the list: in exact-match mode the query IS the plaintext
@@ -14,7 +15,7 @@ from .models import AuditEvent
 # text. Secret-shaped keys are belt-and-braces for client-supplied details.
 REDACTED_DETAIL_KEYS = {
     "query", "password", "passwd", "secret", "primary_secret", "api_key",
-    "apikey", "token", "messages", "prompt", "pasted_text", "totp_secret",
+    "apikey", "token", "messages", "prompt", "pasted_text", "totp_secret", "fields", "source_excerpt", "notes", "content",
 }
 _REDACTED_PLACEHOLDER = "[REDACTED]"
 
@@ -26,15 +27,31 @@ def safe_detail(detail: dict | None) -> dict:
 
     def _scrub(value: object) -> object:
         if isinstance(value, dict):
-            return {
-                key: _REDACTED_PLACEHOLDER if str(key).lower() in REDACTED_DETAIL_KEYS else _scrub(item)
-                for key, item in value.items()
-            }
+            result = {}
+            for key, item in value.items():
+                name = str(key).lower()
+                if name in {"prompt_tokens", "completion_tokens", "total_tokens"} and type(item) is int:
+                    result[key] = item
+                elif name == "hide_secret" and type(item) is bool:
+                    result[key] = item
+                elif name in REDACTED_DETAIL_KEYS or is_secret_key(str(key)):
+                    result[key] = _REDACTED_PLACEHOLDER
+                else:
+                    result[key] = _scrub(item)
+            return result
         if isinstance(value, list):
             return [_scrub(item) for item in value]
         return value
 
     return _scrub(detail)
+
+
+def _utc(value: datetime) -> datetime:
+    # SQLite returns a naive datetime for CURRENT_TIMESTAMP and drops offsets
+    # on writes. Normalize client timestamps both before storage and on read.
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
 
 
 def log_event(
@@ -55,7 +72,7 @@ def log_event(
         record_id=record_id,
         allowed=allowed,
         detail_json=json.dumps(safe_detail(detail)),
-        **({"ts": occurred_at} if occurred_at else {}),
+        **({"ts": _utc(occurred_at)} if occurred_at else {}),
     )
     db.add(event)
     db.commit()
@@ -69,7 +86,7 @@ def event_view(event: AuditEvent) -> dict:
         detail = {}
     return {
         "id": event.id,
-        "ts": event.ts,
+        "ts": _utc(event.ts),
         "actor_type": event.actor_type,
         "actor": event.actor,
         "action": event.action,
@@ -103,10 +120,11 @@ def stats(db: Session, *, window_hours: int = 24, sample_cap: int = 5000) -> dic
     trailing hourly activity series. Totals come from SQL aggregates; the
     breakdowns aggregate a capped recent sample in Python (the log is append
     only, so the tail is what the dashboard shows anyway)."""
-    since = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(hours=window_hours)
+    now = datetime.now(timezone.utc)
+    since = now - timedelta(hours=window_hours)
     total = db.scalar(select(func.count(AuditEvent.id))) or 0
     recent = db.scalar(
-        select(func.count(AuditEvent.id)).where(AuditEvent.ts >= since)
+        select(func.count(AuditEvent.id)).where(AuditEvent.ts.between(since, now))
     ) or 0
     denied = db.scalar(
         select(func.count(AuditEvent.id)).where(AuditEvent.allowed.is_(False))
@@ -121,21 +139,19 @@ def stats(db: Session, *, window_hours: int = 24, sample_cap: int = 5000) -> dic
     counts_by_hour: dict[str, int] = {}
     for event in sample:
         per_action[event.action] = per_action.get(event.action, 0) + 1
-        ts = event.ts
-        if ts.tzinfo is not None:
-            ts = ts.replace(tzinfo=None)
-        if ts >= since:
+        ts = _utc(event.ts)
+        if since <= ts <= now:
             per_actor[event.actor] = per_actor.get(event.actor, 0) + 1
             key = ts.strftime("%Y-%m-%dT%H:00:00")
             counts_by_hour[key] = counts_by_hour.get(key, 0) + 1
 
     # Zero-fill every hour in the window so the dashboard sparkline has no gaps.
     filled: list[dict] = []
-    now_hour = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
+    now_hour = now.replace(minute=0, second=0, microsecond=0)
     for step in range(window_hours, -1, -1):
         bucket_dt = now_hour - timedelta(hours=step)
         key = bucket_dt.strftime("%Y-%m-%dT%H:00:00")
-        filled.append({"hour": key, "count": counts_by_hour.get(key, 0)})
+        filled.append({"hour": bucket_dt.isoformat(), "count": counts_by_hour.get(key, 0)})
 
     return {
         "total": total,

@@ -10,7 +10,7 @@ process's memory and the system clipboard.
 
 Data source: the vault blob the SecretBox macOS app stores in the user's
 login Keychain (service/account configurable via env). Reading it may prompt
-once for keychain access — choose "Always Allow".
+for Keychain access. Grant access only to a client you trust.
 
 Env overrides (strictly allowlisted):
   SECRETBOX_KEYCHAIN_SERVICE  (default: Hendrix.SecretBox)
@@ -19,6 +19,7 @@ Env overrides (strictly allowlisted):
                                set, every tool call is reported to the
                                server's audit trail POST /api/audit, best
                                effort; no secrets are ever included)
+  SECRETBOX_AUDIT_TOKEN_FILE  (private file containing the append-only token)
   SECRETBOX_AGENT_NAME        (default: mcp-agent; label shown in the
                                server dashboard's Agent Audit tab)
 """
@@ -30,11 +31,14 @@ import hmac
 import json
 import os
 import re
+import select
 import subprocess
 import sys
 import threading
 import urllib.request
+from pathlib import Path
 from typing import Any
+from urllib.parse import quote, quote_plus, unquote, urlsplit
 
 SERVER_NAME = "secretbox"
 SERVER_VERSION = "1.1.0"
@@ -52,7 +56,7 @@ KEYCHAIN_ID_PATTERN = re.compile(r"^[A-Za-z0-9._\-]{1,128}$")
 # Same allowlist discipline for the optional server-audit endpoint: only a
 # base URL + agent label, and the URL must be http(s) to a host the user set
 # explicitly via env (default: off — no network activity unless configured).
-AUDIT_URL_PATTERN = re.compile(r"^https?://[A-Za-z0-9._\-]+(:\d+)?(/.*)?$")
+AUDIT_URL_PATTERN = re.compile(r"^https?://(?:[A-Za-z0-9._\-]+|\[::1\])(:\d+)?$")
 AUDIT_TIMEOUT_SECONDS = 2.0
 
 SECRET_FIELD_KEYS = {
@@ -74,7 +78,7 @@ METADATA_FIELD_KEYS = {
     "sasl_username", "access_key", "ak", "aws_access_key_id",
 }
 
-URI_RE = re.compile(r"\b([a-z][a-z0-9+.\-]*://)([^@/\s\"']+)@", re.IGNORECASE)
+URI_RE = re.compile(r"\b([a-z][a-z0-9+.\-]*://)([^/\s\"']+)@", re.IGNORECASE)
 
 
 class VaultUnavailable(RuntimeError):
@@ -152,36 +156,40 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 def _post_audit(base_url: str, payload: dict[str, Any]) -> None:
     try:
-        from urllib.parse import urlparse
-
-        parsed = urlparse(base_url)
-        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        if not AUDIT_URL_PATTERN.fullmatch(base_url):
             return
-        if not KEYCHAIN_ID_PATTERN.match(parsed.hostname):
+        parsed = urlsplit(base_url)
+        if parsed.scheme == "http" and parsed.hostname not in {"127.0.0.1", "::1", "localhost"}:
             return
-        if _blocked_audit_ip(parsed.hostname):
+        if not parsed.hostname or _blocked_audit_ip(parsed.hostname):
             return
 
-        endpoint = f"{parsed.scheme}://{parsed.hostname}"
-        if parsed.port:
-            endpoint += f":{parsed.port}"
-        endpoint += "/api/audit"
-
+        headers = {"Content-Type": "application/json"}
+        token_path = os.environ.get("SECRETBOX_AUDIT_TOKEN_FILE")
+        if token_path is not None:
+            path = Path(token_path).expanduser()
+            if not path.is_absolute() or not path.is_file() or path.stat().st_mode & 0o077:
+                return
+            token = path.read_text(encoding="ascii").rstrip("\r\n")
+            if len(token) < 32 or not token.isprintable() or " " in token:
+                return
+            headers["Authorization"] = "Bearer " + token
         request = urllib.request.Request(
-            endpoint,
+            base_url + "/api/audit",
             data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
+            headers=headers,
             method="POST",
         )
-        opener = urllib.request.build_opener(_NoRedirect)
-        opener.open(request, timeout=AUDIT_TIMEOUT_SECONDS).read()
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
+        with opener.open(request, timeout=AUDIT_TIMEOUT_SECONDS):
+            pass
     except Exception:
         pass  # audit reporting is best-effort by design
 
 
 def report_audit(action: str, record_id: str | None = None, allowed: bool = True, detail: dict[str, Any] | None = None) -> None:
     base = os.environ.get("SECRETBOX_SERVER_URL", "").rstrip("/")
-    if not base or not AUDIT_URL_PATTERN.match(base):
+    if not base or not AUDIT_URL_PATTERN.fullmatch(base):
         return
     payload = audit_payload(action, record_id, allowed, detail)
     threading.Thread(target=_post_audit, args=(base, payload), daemon=True).start()
@@ -193,11 +201,18 @@ def _scrub_uri(value: str) -> str:
     def _sub(match: re.Match[str]) -> str:
         userinfo = match.group(2)
         if ":" in userinfo:
-            user, _, _ = userinfo.rpartition(":")
+            user, _, _ = userinfo.partition(":")
             return f"{match.group(1)}{user}:[REDACTED]@"
         return f"{match.group(1)}[REDACTED]@"
 
-    return URI_RE.sub(_sub, value)
+    value = re.sub(r"otpauth://\S+", "[REDACTED]", value, flags=re.I)
+    value = URI_RE.sub(_sub, value)
+    # URLs can carry opaque tokens under arbitrary parameter names.
+    value = re.sub(r"(\b[a-z][a-z0-9+.\-]*://[^\s?#]+)[?#]\S+", r"\1", value, flags=re.I)
+    return re.sub(
+        r"(?i)\b(password|passwd|pwd|api[_-]?key|secret|token|authorization)\s*[:=]\s*(?:Bearer\s+)?\S+",
+        r"\1=[REDACTED]", value,
+    )
 
 
 def scrub(value: Any) -> Any:
@@ -211,21 +226,11 @@ def scrub(value: Any) -> Any:
     return value
 
 
-def password_shape(secret: str) -> dict[str, Any]:
-    return {
-        "length": len(secret),
-        "has_upper": any(c.isupper() for c in secret),
-        "has_lower": any(c.islower() for c in secret),
-        "has_digit": any(c.isdigit() for c in secret),
-        "has_symbol": any(not c.isalnum() for c in secret),
-    }
-
-
 def load_records() -> list[dict[str, Any]]:
     """Read the vault blob from the login Keychain via the security CLI."""
     result = subprocess.run(
         [
-            "security", "find-generic-password",
+            "/usr/bin/security", "find-generic-password",
             "-s", keychain_service(),
             "-a", keychain_account(),
             "-w",
@@ -236,16 +241,14 @@ def load_records() -> list[dict[str, Any]]:
     )
     if result.returncode != 0:
         raise VaultUnavailable(
-            "SecretBox vault not found in Keychain. Launch the SecretBox app and "
-            "save at least one record first. If macOS asks about keychain access, "
-            "choose \"Always Allow\"."
+            "SecretBox vault unavailable. Check Keychain access and save a local record in the app."
         )
     try:
         blob = json.loads(result.stdout)
     except json.JSONDecodeError as exc:
-        raise VaultUnavailable(f"Vault blob in Keychain is not valid JSON: {exc}") from exc
+        raise VaultUnavailable("SecretBox could not decode the vault.") from exc
     records = blob.get("records") if isinstance(blob, dict) else blob
-    if not isinstance(records, list):
+    if not isinstance(records, list) or any(not isinstance(r, dict) for r in records):
         raise VaultUnavailable("Vault blob has an unexpected format.")
     return records
 
@@ -261,10 +264,16 @@ def ai_access_level(record: dict[str, Any]) -> str:
     unrecognized resolves to "none" — deny by default.
     """
     permissions = record.get("permissions")
-    if isinstance(permissions, dict):
+    if "permissions" in record:
+        if not isinstance(permissions, dict):
+            return "none"
         level = permissions.get("aiAccess")
-        if level in _ACCESS_ORDER:
-            return level
+        if not isinstance(level, str) or level not in _ACCESS_ORDER:
+            return "none"
+        # This stdio adapter cannot perform device-owner authentication.
+        if level == "metadata_and_tools" and permissions.get("requireReauth", False) is not False:
+            return "metadata"
+        return level
     if record.get("aiReadable") is True:
         return "metadata_and_tools"
     return "none"
@@ -289,43 +298,78 @@ def ai_readable_records() -> list[dict[str, Any]]:
 
 def redact_record(record: dict[str, Any]) -> dict[str, Any]:
     """Project a record onto safe metadata fields only."""
-    field_map = record.get("fieldMap") or {}
+    known = [record.get("primarySecret")]
+    totp = record.get("totp")
+    if isinstance(totp, dict):
+        seed = totp.get("secret")
+        if isinstance(seed, str):
+            known.extend([seed, seed.lower(), seed.upper()])
     fields: dict[str, str] = {}
-    for key, value in field_map.items():
-        if key.lower() in SECRET_FIELD_KEYS:
+    # Swift encodes VaultField[], never the computed fieldMap. Older exports
+    # can have a map only. An explicit hidden flag always wins.
+    entries = record.get("fields") or []
+    hidden_keys = set()
+    if not entries:
+        entries = [{"key": key, "value": value} for key, value in (record.get("fieldMap") or {}).items()]
+    for entry in entries:
+        key = str(entry.get("key", "")).strip().lower()
+        value = entry.get("value")
+        semantic = str(entry.get("semantic") or "").lower()
+        if not isinstance(value, str) or not value:
             continue
-        if isinstance(value, str) and value:
+        if entry.get("hidden", False) is not False or key in SECRET_FIELD_KEYS or (
+            semantic and semantic not in METADATA_FIELD_KEYS and semantic not in {"uri", "text", "number"}
+        ):
+            hidden_keys.add(key)
+            known.append(value)
+            continue
+        if key in METADATA_FIELD_KEYS:
             fields[key] = value
-    meta = {
-        "id": record.get("id"),
-        "name": record.get("name"),
-        "type": record.get("recordType") or record.get("itemType"),
-        "cluster": record.get("clusterID") or record.get("clusterLabel"),
-        "username": record.get("username"),
-        "subtitle": record.get("subtitle"),
-        "fields": {k: v for k, v in fields.items() if k.lower() in METADATA_FIELD_KEYS},
-        "tags": record.get("tags") or [],
-        "match_reason": record.get("matchReason"),
+    for key in hidden_keys:
+        known.append(fields.pop(key, None))
+    if "username" in hidden_keys:
+        known.extend([record.get("username"), record.get("subtitle")])
+    variants = {
+        variant for secret in known if isinstance(secret, str) and secret
+        for variant in (secret, quote(secret, safe=""), quote_plus(secret), unquote(secret))
+        if variant
     }
-    return {k: v for k, v in meta.items() if v not in (None, {}, [])}
+
+    def clean(value: Any) -> str:
+        if not isinstance(value, str):
+            return ""
+        value = _scrub_uri(value)
+        for variant in sorted(variants, key=len, reverse=True):
+            value = value.replace(variant, "[REDACTED]")
+        return value
+
+    meta = {
+        "id": clean(record.get("id")),
+        "name": clean(record.get("name")),
+        "type": clean(record.get("recordType") or record.get("templateType") or record.get("itemType")),
+        "cluster": clean(record.get("clusterID") or record.get("clusterLabel")),
+        "username": "" if "username" in hidden_keys else clean(fields.get("username") or record.get("username")),
+        "subtitle": "" if "username" in hidden_keys else clean(record.get("subtitle")),
+        "fields": {k: clean(v) for k, v in fields.items()},
+        "tags": [clean(tag) for tag in record.get("tags") or [] if isinstance(tag, str)],
+    }
+    return {k: v for k, v in meta.items() if v}
 
 
 def rank_records(records: list[dict[str, Any]], query: str) -> list[dict[str, Any]]:
-    query = query.strip().lower()
+    query = query.strip().casefold()
     if not query:
         return list(records)
 
-    def score(record: dict[str, Any]) -> int:
-        hay = [record.get("name") or "", record.get("recordType") or "",
-               record.get("templateType") or "", record.get("clusterID") or "",
-               record.get("clusterLabel") or "", " ".join(record.get("tags") or [])]
-        field_map = record.get("fieldMap") or {}
-        hay.extend(str(v) for v in field_map.values())
-        hay.append(record.get("subtitle") or "")
-        text = " ".join(hay).lower()
-        if query in text:
-            return 100 - text.index(query)
-        return 0
+    def score(record: dict[str, Any]) -> float:
+        # Match exactly the visible projection. A match must never disclose
+        # that a hidden or unlisted field contained a guessed value.
+        visible = redact_record(record)
+        hay = [visible.get(key, "") for key in ("name", "type", "cluster", "username", "subtitle")]
+        hay.extend(visible.get("tags", []))
+        hay.extend(visible.get("fields", {}).values())
+        position = " ".join(hay).casefold().find(query)
+        return 0 if position < 0 else 1 / (1 + position)
 
     scored = [(score(r), r) for r in records]
     return [r for s, r in sorted(scored, key=lambda pair: -pair[0]) if s > 0]
@@ -345,7 +389,6 @@ def tool_search_credentials(args: dict[str, Any]) -> dict[str, Any]:
         "content": [{
             "type": "text",
             "text": json.dumps({
-                "query": query,
                 "count": len(matches),
                 "total_records": len(records),
                 "results": [scrub(redact_record(r)) for r in matches],
@@ -359,7 +402,7 @@ def tool_search_credentials(args: dict[str, Any]) -> dict[str, Any]:
 def tool_list_credentials(args: dict[str, Any]) -> dict[str, Any]:
     limit = max(1, min(int(args.get("limit", 25)), 100))
     records = ai_readable_records()
-    ordered = sorted(records, key=lambda r: str(r.get("name") or ""))[:limit]
+    ordered = sorted(records, key=lambda r: redact_record(r).get("name", ""))[:limit]
     report_audit("list", detail={"results": len(ordered), "visible_total": len(records)})
     return {
         "content": [{
@@ -382,7 +425,6 @@ def tool_get_credential(args: dict[str, Any]) -> dict[str, Any]:
             payload["ai_access"] = level
             secret = record.get("primarySecret")
             if isinstance(secret, str) and secret:
-                payload["password_shape"] = password_shape(secret)
                 if level == "metadata_and_tools":
                     payload["note"] = ("Plaintext is never returned. Use copy_password "
                                        "to place it on the clipboard"
@@ -401,9 +443,47 @@ def tool_get_credential(args: dict[str, Any]) -> dict[str, Any]:
                     "text": json.dumps(payload, ensure_ascii=False, indent=2),
                 }]
             }
-    report_audit("get_record", record_id=record_id, allowed=False,
+    report_audit("get_record", allowed=False,
                  detail={"reason": "not found or not visible to agents"})
-    return _tool_error(f"No record with id {record_id!r}.")
+    return _tool_error("No record with id available to this tool.")
+
+
+# A separate macOS process owns this timer, including after the MCP client
+# disconnects. Only a constant program goes on argv. Its stdin stays private.
+_CLIPBOARD_SCRIPT = r"""
+ObjC.import("AppKit");
+const board = $.NSPasteboard.generalPasteboard;
+const data = $.NSFileHandle.fileHandleWithStandardInput.readDataToEndOfFile;
+const text = $.NSString.alloc.initWithDataEncoding(data, $.NSUTF8StringEncoding);
+const item = $.NSPasteboardItem.alloc.init;
+if (!item.setStringForType(text, $.NSPasteboardTypeString) ||
+    !item.setStringForType($(""), $("org.nspasteboard.ConcealedType"))) throw Error("item");
+board.clearContents;
+if (!board.writeObjects($.NSArray.arrayWithObject(item))) throw Error("write");
+const generation = board.changeCount;
+$.NSFileHandle.fileHandleWithStandardOutput.writeData($("ok\n").dataUsingEncoding($.NSUTF8StringEncoding));
+$.NSThread.sleepForTimeInterval(30);
+if (board.changeCount === generation) board.clearContents;
+void 0;
+"""
+
+
+def copy_concealed(value: str) -> bool:
+    """No plain pbcopy fallback: fail closed if concealment is unavailable."""
+    try:
+        worker = subprocess.Popen(
+            ["/usr/bin/osascript", "-l", "JavaScript", "-e", _CLIPBOARD_SCRIPT],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        threading.Thread(target=worker.wait, daemon=True).start()
+        with worker.stdin, worker.stdout:
+            worker.stdin.write(value.encode())
+            worker.stdin.close()
+            ready, _, _ = select.select([worker.stdout], [], [], 5)
+            return bool(ready) and worker.stdout.readline() == b"ok\n"
+    except OSError:
+        return False
 
 
 def tool_copy_password(args: dict[str, Any]) -> dict[str, Any]:
@@ -414,29 +494,26 @@ def tool_copy_password(args: dict[str, Any]) -> dict[str, Any]:
             if not isinstance(secret, str) or not secret:
                 report_audit("copy_password", record_id=record_id, allowed=False,
                              detail={"reason": "no stored secret"})
-                return _tool_error(f"Record {record_id!r} has no stored secret.")
-            proc = subprocess.run(
-                ["pbcopy"], input=secret, text=True, capture_output=True, shell=False
-            )
-            if proc.returncode != 0:
+                return _tool_error("This record has no stored password.")
+            if not copy_concealed(secret):
                 report_audit("copy_password", record_id=record_id, allowed=False,
                              detail={"reason": "clipboard write failed"})
-                return _tool_error("Failed to write to macOS clipboard (pbcopy).")
+                return _tool_error("Could not write a concealed clipboard item.")
             report_audit("copy_password", record_id=record_id, allowed=True)
             return {
                 "content": [{
                     "type": "text",
                     "text": json.dumps({
                         "copied": True,
-                        "record": record.get("name"),
+                        "record": redact_record(record).get("name"),
                         "hint": "The secret is on the clipboard and was NOT shown "
                                 "in this conversation. Paste it where needed.",
                     }, ensure_ascii=False),
                 }]
             }
-    report_audit("copy_password", record_id=record_id, allowed=False,
+    report_audit("copy_password", allowed=False,
                  detail={"reason": "not found or not visible to agents"})
-    return _tool_error(f"No record with id {record_id!r}.")
+    return _tool_error("No record with id available to this tool.")
 
 
 def totp_code(secret: str, digits: int = 6, period: int = 30,
@@ -447,7 +524,11 @@ def totp_code(secret: str, digits: int = 6, period: int = 30,
     import struct
     import time
 
+    if algorithm.upper() not in {"SHA1", "SHA256", "SHA512"} or not 6 <= digits <= 8 or not 15 <= period <= 120:
+        raise ValueError("Invalid TOTP parameters")
     normalized = secret.replace(" ", "").replace("-", "").upper()
+    if len(normalized.rstrip("=")) < 8:
+        raise ValueError("Invalid TOTP seed")
     padded = normalized + "=" * ((8 - len(normalized) % 8) % 8)
     key = base64.b32decode(padded)
     counter = int((time.time() if now is None else now) // max(1, period))
@@ -467,35 +548,32 @@ def tool_copy_totp(args: dict[str, Any]) -> dict[str, Any]:
             if not isinstance(totp, dict) or not totp.get("secret"):
                 report_audit("copy_totp", record_id=record_id, allowed=False,
                              detail={"reason": "no TOTP seed"})
-                return _tool_error(f"Record {record_id!r} has no two-step verification seed.")
+                return _tool_error("This record has no two-step verification seed.")
             code = totp_code(
                 str(totp.get("secret")),
                 digits=int(totp.get("digits") or 6),
                 period=int(totp.get("period") or 30),
                 algorithm=str(totp.get("algorithm") or "SHA1"),
             )
-            proc = subprocess.run(
-                ["pbcopy"], input=code, text=True, capture_output=True, shell=False
-            )
-            if proc.returncode != 0:
+            if not copy_concealed(code):
                 report_audit("copy_totp", record_id=record_id, allowed=False,
                              detail={"reason": "clipboard write failed"})
-                return _tool_error("Failed to write to macOS clipboard (pbcopy).")
+                return _tool_error("Could not write a concealed clipboard item.")
             report_audit("copy_totp", record_id=record_id, allowed=True)
             return {
                 "content": [{
                     "type": "text",
                     "text": json.dumps({
                         "copied": True,
-                        "record": record.get("name"),
+                        "record": redact_record(record).get("name"),
                         "hint": "The current verification code is on the clipboard; "
                                 "the seed never enters this conversation.",
                     }, ensure_ascii=False),
                 }]
             }
-    report_audit("copy_totp", record_id=record_id, allowed=False,
+    report_audit("copy_totp", allowed=False,
                  detail={"reason": "not found or not visible to agents"})
-    return _tool_error(f"No record with id {record_id!r}.")
+    return _tool_error("No record with id available to this tool.")
 
 
 def _tool_error(message: str) -> dict[str, Any]:
@@ -532,8 +610,7 @@ TOOLS = [
     {
         "name": "get_credential",
         "description": (
-            "Get one record's redacted metadata plus the secret's shape "
-            "(length/charset classes only — never the plaintext). The user may "
+            "Get redacted metadata and access level for one record. The user may "
             'paste a "<secretbox-credential id=...>" reference instead of a '
             "secret; use its id as record_id here."
         ),
@@ -595,35 +672,42 @@ def handle_message(message: dict[str, Any]) -> dict[str, Any] | None:
     method = message.get("method")
     msg_id = message.get("id")
 
+    if (not isinstance(method, str) or type(msg_id) not in (str, int, type(None))
+            or message.get("jsonrpc") != "2.0"):
+        return _error(None, -32600, "Invalid Request")
+    if msg_id is None:
+        return None  # Notifications cannot trigger clipboard operations.
+    params = message.get("params", {})
+    if not isinstance(params, dict):
+        return _error(msg_id, -32602, "Invalid parameters")
+
     if method == "initialize":
-        requested = message.get("params", {}).get("protocolVersion")
+        requested = params.get("protocolVersion")
+        if not isinstance(requested, str):
+            requested = ""
         version = requested if requested in SUPPORTED_PROTOCOL_VERSIONS else "2025-06-18"
         return _result(msg_id, {
             "protocolVersion": version,
             "capabilities": {"tools": {"listChanged": False}},
             "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
         })
-    if method == "notifications/initialized":
-        return None
     if method == "ping":
         return _result(msg_id, {})
     if method == "tools/list":
         return _result(msg_id, {"tools": TOOLS})
     if method == "tools/call":
-        params = message.get("params", {})
         name = params.get("name")
-        handler = TOOL_HANDLERS.get(name)
-        if handler is None:
-            return _error(msg_id, -32602, f"Unknown tool: {name}")
+        arguments = params.get("arguments", {})
+        if not isinstance(name, str) or not isinstance(arguments, dict) or name not in TOOL_HANDLERS:
+            return _error(msg_id, -32602, "Invalid tool or parameters")
         try:
-            return _result(msg_id, handler(dict(params.get("arguments") or {})))
+            return _result(msg_id, TOOL_HANDLERS[name](arguments))
         except VaultUnavailable as exc:
             return _result(msg_id, _tool_error(str(exc)))
-        except Exception as exc:  # noqa: BLE001 - surface as tool error
-            return _result(msg_id, _tool_error(f"{type(exc).__name__}: {exc}"))
-    if msg_id is None:
-        return None  # unknown notification: ignore
-    return _error(msg_id, -32601, f"Method not found: {method}")
+        except Exception:
+            # Decoders, subprocesses and conversion failures can quote inputs.
+            return _result(msg_id, _tool_error("Unable to complete the operation. Check the input and vault."))
+    return _error(msg_id, -32601, "Method not found")
 
 
 def _result(msg_id: Any, result: dict[str, Any]) -> dict[str, Any]:
@@ -641,7 +725,7 @@ def serve(stdin=sys.stdin, stdout=sys.stdout) -> None:
             continue
         try:
             message = json.loads(line)
-        except json.JSONDecodeError:
+        except (ValueError, RecursionError):
             response = _error(None, -32700, "Parse error")
         else:
             if not isinstance(message, dict):

@@ -1,124 +1,114 @@
 [English](TESTING.md) · **简体中文**
 
-# Testing
+# 测试 SecretBox
 
-## 按改动选择本地验证
+## 选择本地检查
 
-从可能受影响的行为入手。跨组件改动组合相关检查，发现回归、准备发布或用户要求全量时再扩大覆盖。CI 的覆盖范围不等于每次本地改动的最低要求。
+从改动直接影响的行为开始。多个客户端共享数据格式或安全边界时扩大覆盖。跨项目变更可运行组合回归。修正文档错字无需启动 Xcode 或 Docker。
 
-| 改动 | 从仓库根目录执行的检查 |
-|---|---|
-| 仅文档或代理规则 | 核对差异、链接、命令和配对译文，运行 `git diff --check`。无需构建应用或运行 pytest。 |
-| 脚本或工作流 | 检查语法，用一次性数据验证受影响的执行路径。调整测试清单时对照源码核对选中的用例。 |
-| Python | 对改动路径运行 Ruff（全仓用 `ruff check .`），按下方命令选择相关 pytest 用例。 |
-| 应用逻辑或界面 | 在受影响平台选跑模型、TOTP 或 UI 测试。快照检查布局，权限、遮蔽与剪贴板行为用具体断言验证。 |
-| 捕获或搜索 | Swift 捕获跑 `CaptureParserGoldenTests`，应用搜索跑相关模型测试。服务端解析或搜索跑相关 pytest 和 [persona-200](#persona-200-场景套件服务器)。共享语料变更同时验证 Swift 与 `test_capture_golden.py`。 |
-| 安全或共享契约 | 覆盖改动涉及的各端，按场景验证允许、拒绝、记录不存在与防泄漏路径。见[安全覆盖](#安全覆盖)。保留质量下限，审查快照变化。 |
+| 改动 | 建议检查，在仓库根目录执行 |
+| --- | --- |
+| 规则、指南、链接 | `git diff --check` 和 `python3 scripts/check-docs.py`。对照代码、双语版本和变动的命令检查说明。 |
+| Apple 会话、存储或权限 | `./scripts/test-macos.sh unit`。共享行为加跑 iOS 单元测试，交互变化验证相应 UI 用例。 |
+| 布局或导航 | `./scripts/test-macos.sh ui` 或 `./scripts/test-ios.sh ui`。Mac 相关页面对比快照。 |
+| 服务端逻辑 | 激活 [Python 环境](#python-环境)，先运行对应测试，例如 `(cd server && python -m pytest tests/test_vault_lifecycle.py -q)`。 |
+| 控制台 | 用 pytest 运行 `server/tests/test_dashboard.py`，并执行 [Chrome 流程](#浏览器与客户端契约)。 |
+| MCP 权限或安装 | `(cd mcp-server && python -m pytest -q)`。搜索或工具变化加跑离线评估。 |
+| 录入或检索 | 验证相关解析器、[合成场景及质量下限](#安全覆盖)，覆盖正负例。 |
+| 共享 API 或存储 | 运行两端测试及 [Swift 契约验证](#浏览器与客户端契约)。服务端安装、迁移或恢复改动还需[部署验证](#部署验证)。 |
 
-### 定向运行
+任务完成时，请求的行为应已实现，相关检查通过或已说明剩余限制，最终差异只包含预期改动。定位失败并处理回归，单独列出受阻检查。测试及报告中只用虚构数据。
 
-服务端测试依赖见 `server/requirements.txt`。部分用例会整表删除数据。`server/tests/conftest.py` 优先使用 `SECRETBOX_TEST_DATABASE_URL`，其次使用 `DATABASE_URL`。在测试进程中清除两者即可使用一次性数据库。可按需将 `tests` 换成具体文件或 pytest 用例标识。
+## Python 环境
 
-```bash
-(cd server && env -u DATABASE_URL -u SECRETBOX_TEST_DATABASE_URL python3 -m pytest tests)
-(cd mcp-server && python3 -m pytest test_secretbox_mcp.py)
+CI 覆盖 Python 3.10 和 3.12。开发时在仓库根目录创建独立虚拟环境。原生服务可使用自己的[运行环境](server/README.zh-CN.md#本地运行)。
+
+```sh
+python3 -m venv .venv
+. .venv/bin/activate
+python -m pip install --require-hashes --only-binary=:all: -r server/requirements.lock
+python -m pip install -r server/requirements.txt ruff==0.17.6
+python -m pip check
+./scripts/test.sh --python
 ```
 
-Swift 通过 `-only-testing` 选套件或方法。iOS 目标改用 `platform=iOS Simulator,name=iPhone 17` 和 `.derived-ios`。只验证 macOS 分类器的 50 样本回归可用 `./scripts/test-sample-set-macos.sh`。
+最后一条命令检查文档，运行 Ruff、服务端和 MCP pytest、五个离线 MCP 场景以及临时目录中的人格场景套件。macOS 剪贴板集成测试在 Mac 上执行。其他平台的 `./scripts/test.sh` 默认执行以上组合。macOS 默认运行 `--all`，还包含两套 Apple 完整测试和 Swift 契约验证。浏览器和 Docker 单独运行。
 
-```bash
-xcodebuild -project SecretBox/SecretBox.xcodeproj -scheme SecretBox \
-  -destination "platform=macOS,arch=$(uname -m)" -derivedDataPath .derived \
-  -parallel-testing-enabled NO test -only-testing:SecretBoxTests/TOTPEngineTests
+更新运行依赖时，修改[直接依赖版本](server/requirements-runtime.txt)，在 `server/` 中按[锁文件](server/requirements.lock)头部的命令重新生成锁文件，验证两个 Python 版本。复现提示性的依赖审计可安装 `pip-audit==2.10.1`，执行 `pip-audit --progress-spinner off --require-hashes --disable-pip -r server/requirements.lock`。该操作会查询外部公告服务。
+
+## Apple 平台
+
+使用 macOS 和 Xcode 26.3 及以上。iPhone 测试需要 iOS 26.2 及以上模拟器运行时。脚本默认使用 `/Applications/Xcode.app/Contents/Developer`，可用 `DEVELOPER_DIR` 指定其他路径。本机模拟器名称若与 `iPhone 17` 不同，请设置 `SECRETBOX_SIMULATOR`。可用 `SECRETBOX_DERIVED_DATA` 自定义构建目录。
+
+同步目录仅构建 `*.swift` 和应用的 `Assets.xcassets`，快照测试直接从源码目录读取基线。仅靠 Git 忽略规则无法阻止本地文件进入构建。新增应用资源时，检查 Debug 和 Release 两套配置，运行 `./scripts/build-macos.sh`。脚本在 `Contents/Resources` 中仅接受编译后的资源文件 `Assets.car` 和图标 `AppIcon.icns`，使用 `--archive` 时还会解压复核。确认需要新增资源后再同步调整检查。Mac 打包脚本还会拒绝包含 UI 测试开关、覆盖率插桩或本地源码路径的 Release 可执行文件。
+
+| `./scripts/test-macos.sh` 或 `./scripts/test-ios.sh` 后的参数 | 覆盖范围 |
+| --- | --- |
+| `unit` | 应用模型、存储、权限、TOTP 与共享录入语料 |
+| `ui` | 各平台的 XCUITest 交互 |
+| `functional` | 单元及界面测试 |
+| `full`（默认） | 功能测试，Mac 另含快照对比 |
+| `sample` | 50 个样本的持久化与分类测试 |
+| `standalone`（仅 Mac） | IDE 测试会话无法启动时，直接用 XCTest 运行单元及快照测试。界面自动化和文档渲染需单独验证。 |
+| `snapshots` / `docs`（仅 Mac） | 分别用于对比已审查基线或显式重新生成文档截图 |
+
+XCTest 自动发现用例。迭代时可在 Xcode 的测试导航栏单独运行。Mac 启用自动化超时说明宿主未能启动 UI 测试，脚本仅对此类启动失败重试一次。断言失败或执行用例数为零都会导致运行失败。模拟器通过不能证明真机身份验证、钥匙串访问控制或相机录入可用。
+
+Mac 调试结束后如有暂停的应用，优先在 Xcode 中停止调试。`./scripts/kill-stale-secretbox.sh` 仅列出当前用户暂停的实例。确认调试会话已废弃时，可用 `./scripts/kill-stale-secretbox.sh --kill PID` 强制结束指定进程，未保存的内容会丢失。进程存活时间无法区分废弃会话和手动断点。
+
+验证[本机恢复](README.zh-CN.md#备份本地密码库)时，用合成条目与隔离存储覆盖错误密钥、文件截断、拒绝身份验证、非空目标库、写入失败、无法校验写入和清除 AI 授权。发布前在另一台真机上验证备份，私下核对秘密与 TOTP 设置，保留原始库。
+
+### 快照与文档截图
+
+Mac 快照固定 2 倍渲染、`en_US` 区域与指定外观。[SnapshotLite](SecretBox/SecretBoxTests/SnapshotLite.swift) 要求 98% 像素一致，失败时将 `*-failed.png` 写在[已审查图片](SecretBox/SecretBoxTests/__Snapshots__/ViewSnapshotTests/)旁边。逐一核对变化。确认符合预期后只替换相应基线并重新比较。遮罩及访问控制仍需行为测试覆盖。请勿降低容差要求来接受回归。
+
+`./scripts/test-macos.sh docs` 使用虚构条目录制真实 SwiftUI 视图，写入 [docs/screenshots](docs/screenshots/)。常规测试排除该写入操作。更新控制台截图时，给下方浏览器脚本传入 `--screenshots "$(mktemp -d)"`，检查 `overview.png`，将审查后的图片复制为 `docs/screenshots/dashboard.png`。切勿使用个人密码库截图。
+
+## 浏览器与客户端契约
+
+激活 Python 环境后，用已安装的 Google Chrome 运行浏览器验证。Swift 契约验证需要 Mac 和 Xcode。
+
+```sh
+python -m pip install playwright==1.66.1
+python scripts/test-dashboard.py
+python scripts/test-apple-server.py
 ```
 
-### 自动化覆盖
-
-- [CI](.github/workflows/ci.yml) 在 PR 和推送到 `main` 时运行，覆盖 Ruff、服务端与 MCP pytest、persona-200 下限，以及 macOS 模型、捕获和 TOTP 套件。依赖审计仅供参考。
-- [每夜任务](.github/workflows/nightly.yml) 按计划或手动触发 macOS 与 iOS 脚本，两项结果均供参考。macOS 脚本包含与机器相关的快照和 UI 自动化。
-
-## macOS 应用
-
-```bash
-./scripts/test-macos.sh
-```
-
-它做的事：
-
-- `build-for-testing`
-- 跑单元套件：`SecretBoxAppModelTests`（含 50 样本分类器回归）、`CaptureParserGoldenTests`、`TOTPEngineTests`、`ViewSnapshotTests`
-- 单独跑一遍 `testDiverseFiftySampleSetPersistAndClassify`
-- 逐个跑 `SecretBoxUITests` 里的每一个 UI 测试
-- macOS 自动化超时时对该 UI 测试重试一次
-- 核对 `UI_TESTS` 条目数与 `SecretBoxUITests.swift` 中的测试数，不一致时拒绝启动。增删或重命名用例时同步清单，数量检查无法发现名称过期。
-
-在 macOS 上运行 11 个 UI 测试，跳过 3 个：`testCaptureSaveSearchDetailCopyFlow`、`testCaptureWithOTPAuthShowsLiveCodeAndCopies`、`testReadOnlyPermissionLocksEditing` 走的是 iPhone 导航（返回按钮、滑动滚动），在 iOS 脚本里运行。
-
-**测试隔离。** UI 测试启动（`SECRETBOX_UI_TEST=1`）时拿到的是内存保险库和私有偏好套件，测试钩子在发布构建中被编译掉。阶段 0 之前，被 UI 测试的 App 打开的是真实 Keychain 条目，并且每次启动都会清空它——已验证：被测进程带着 `SECRETBOX_UI_TEST=1` 却没有 `XCTestConfigurationFilePath`，而旧的存储选择恰恰依赖后者。改动之后，约三十次 UI 测试启动让真实保险库条目和真实偏好设置逐字节保持不变。
-
-若 `Sandbox restriction` 或 `testmanagerd.control was invalidated` 阻止 XCTest 运行，可在已获授权的本地 Terminal 或 Xcode 会话重试。环境不可用时继续其他独立检查，说明哪些测试尚未验证。
-
-UI 元素匹配失败时，检查是否有相同 bundle ID 的其他实例干扰 XCUITest。调试会话挂起时先在 Xcode 中停止（⌘.）。仅在确认调试会话已废弃时使用 `./scripts/kill-stale-secretbox.sh`，它会强制终止符合条件的挂起进程，包括在断点处暂停的实例。
-
-**留出几 GB 磁盘。** 每次测试都会在 `.derived/Logs/Test/` 下写入几十 MB 的结果包。磁盘快满时，运行会以误导性的方式失败：`xcodebuild` 以 `Trace/BPT trap` 崩溃，数据库类套件报磁盘错误，本身毫无问题的测试也会失败。
-
-### macOS UI 测试的当前状态（2026-11-26）
-
-完整 `./scripts/test-macos.sh` 已通过：**11 个 macOS UI 测试实际通过，3 个 iPhone 导航测试按平台跳过**，同时构建、全部单元/黄金/TOTP/快照套件和 50 样本回归也通过。UI 阶段现在显式使用本机架构（`platform=macOS,arch=$(uname -m)`），避免了之前多 destination 导致的自动化初始化超时。
-
-之前的失败已按真实边界修复：预览查询把 `menubar.preview` 作为 `ScrollView`；预览模型不再在视图展开/折叠前截断字段；状态文本同时检查可访问性 `label` 与 `value`；macOS Settings 按钮暴露 `toolbar.settings`，测试处理父子重复匹配；Quick Capture 的呈现等待为 15 秒。`testMenuBarSmokeFlowCanSaveAndOpenDashboard` 的过期标题断言此前也已更正。
-
-**快照容差是 2% 的像素。** 一段文案的改写或者一个密码被遮蔽，变化远小于这个比例，不会被察觉——`editor-capture` 的文案被重写之后仍然通过。把快照当作布局检查；真正重要的行为在模型层断言（例如密码遮蔽由 `displayedSecret` / `toggleSecretReveal` 的测试覆盖）。
-
-## iOS 模拟器
-
-```bash
-./scripts/test-ios.sh
-```
-
-先确认存在 iOS 模拟器 runtime，然后在 `iPhone 17` 上：`build-for-testing` → 单元测试 → 50 样本分类器回归 → **7 条 UI 冒烟链路**（登录 / 种子搜索 / 捕获面板打开 / 捕获→保存→搜索→详情→复制密码 / otpauth 捕获→实时验证码→复制 / 只读权限锁定编辑与删除 / 设置面板开关）。菜单栏测试在 iOS 经 `XCTSkip` 跳过。快照套件（`ViewSnapshotTests` + `SnapshotLite`）仅限 macOS，在 iOS 上经 `#if canImport(AppKit)` 编译掉。
-
-捕获/模型单元套件与 `CaptureParserGoldenTests` 现已在 iOS 模拟器运行并全部通过，本轮 7 条 UI 冒烟链路也全部通过。快速捕获测试把 sheet 出现等待从 5 秒放宽到 15 秒，因为 5 秒等待与呈现存在竞争；可访问性层级检查确认 sheet 和字段都正常出现。此次构建发现的 iOS 专用 AppKit import 与 `Duration` 转换问题已修复，macOS 行为不变。
-
-UI 测试备注：带文本输入的 sheet 会在点击固定操作按钮前先收起键盘（在 `editor.scroll` 上滚动）——键盘避让动画进行期间点击会被悄悄丢掉；`focusAndType` 会重试聚焦直到键盘出现。
+两个脚本各自在临时端口启动独立的回环服务。Chrome 覆盖所有者和审计访问、权限、回收站、提供商移除、类似脚本的标题、脱敏、移动布局、退出及闲置过期。契约测试编译不含 Debug 钩子的正式 Swift 模型，注入内存存储，用真实 HTTP 检查密码库切换、模型配置、检索、详情、编辑和删除。两者均使用合成数据，无需外部模型。
 
 ## 安全覆盖
 
-- `SecretBoxTests/CaptureParserGoldenTests.swift` —— 共享的 341 条语料（303 条正例、38 条反例）：主/次密钥、模板、零泄漏/零误报，以及二十次逐字节一致的结构化输出，全部在脱离主 actor 的 detached 任务中执行。用 `python3 testsets/build_capture_golden.py` 重新生成 JSON；新的边界用例加入 `testsets/capture_edge_cases.json`，不要直接改生成文件。
-- `SecretBoxTests/TOTPEngineTests.swift` —— RFC 6238 附录 B 向量（SHA1 八位组、SHA256、六位截断），base32 容错矩阵，`otpauth://` 解析矩阵（最小/完整/非法/拒绝 hotp），周期边界轮换，`secondsRemaining` 不变量。
-- `SecretBoxAppModelTests.swift` —— TOTP 往返、权限持久化、只读锁、`ReauthGate` 注入、AI 访问级（旧版 `aiReadable` 镜像是失败即关闭的：仅 metadata 不置位），菜单栏快速访问，以及阶段 0 新增的：零信号与得分打平的粘贴确定性分类、UI 测试之外空保险库绝不出现演示记录、密钥在主动显示前遮蔽且门控被拒时保持遮蔽、编辑或删除记录后重新遮蔽、复制出的密钥标记为隐藏并自行清除且不覆盖之后的复制、旧版本写入的保险库 blob 仍可解码。
-- `server/tests/test_redaction.py` —— 作为白名单的 AI 红线：六种真实的泄漏形态（多密钥粘贴、百分号编码的 URI 密码、`.env` 块、自然语句交接、JDBC URL、粘连的取码）断言没有任何密钥进入存储或任何 prompt；模型输出无法引入机密级字段；形似凭据的查询绝不到达模型；无命中的搜索不返回任何记录；API 视图不含 hash 与指纹；启动时重新清洗；服务器与 MCP 的白名单完全一致。
-- `server/tests/test_hardening.py` —— 开发密钥需要显式选择；不安全的上游 URL 被拒绝（元数据、链路本地、隧道写法）；网关与审计写入的限流；请求体上限；CSP 按哈希锁定面板的内联脚本；默认拒绝跨域浏览器读取。
-- `server/tests/test_api.py`、`test_dashboard.py` —— TOTP 仅存密文、权限往返、面板接口、审计脱敏、AI 网关契约。
-- `mcp-server/test_secretbox_mcp.py` —— 三级访问解析、stdlib 生成器的 RFC 6238 向量、`copy_totp` 仅走剪贴板 + 种子红线、可选的审计上报。
-- `mcp-server/fuzzy_eval.py` —— 针对专用合成 Keychain account 的五个真实 agent 模糊场景：5/5 通过，覆盖拒绝记录不可见、剪贴板正确性和 transcript 不泄漏；运行后已恢复该 account。
-- `testsets/persona200/` —— 200 个"粘贴并检索"场景；`floors.json` 保存套件不得跌破的头条指标。
-- `server/tests/test_capture_golden.py` —— 冻结服务端提取下限，以及同一 341 条语料上的绝对清洗与幂等不变量。反例不计入冻结解析器的提取数；零误报要求由应用引擎承担。
+- 服务端 pytest 忽略 `DATABASE_URL`，默认使用临时 SQLite 数据库。直接运行 pytest 时会采用显式设置的 `SECRETBOX_TEST_DATABASE_URL`。除非它指向一次性存储，否则请**保持未设置**。测试会清空样本表。组合脚本会取消该变量。
+- 调试版 UI 测试使用内存密码库、私有偏好与独立剪贴板。仅在隔离的 Debug 启动中使用 `SECRETBOX_UI_TEST*`。修改访问或持久化时覆盖拒绝、取消、设备锁定、无效存储和写入失败。
+- 离线 stdio 评估执行 `SECRETBOX_KEYCHAIN_ACCOUNT=secretbox-fuzzy-eval python3 mcp-server/fuzzy_eval.py`。评估器与子进程共享专用测试账号和合成条目，复制操作由模拟实现。可选的[真实智能体评估](mcp-server/README.zh-CN.md)会发送外部请求，可能产生费用。
+- 修改提供商、共享或存储时，用唯一的合成标记表示密码、隐藏字段及设置密钥。同时验证所有者应有的结果，以及不可信响应、模型请求、日志和错误中不包含这些值。覆盖拒绝与不存在的条目、类似凭据的查询以及检索无命中。
 
-## 快照基线
+### 录入与检索
 
-`SecretBoxTests/__Snapshots__/ViewSnapshotTests/`：`login-light`、`login-dark`、`editor-capture`、`menu-bar-capture`、`menu-bar-search`、`search-seeded`、`totp-code`、`totp-code-masked`，以及 `detail-secret-masked`（详情页里遮蔽的密码行）。基线缺失时会录制图片并让测试失败一次。先检查图片是否符合预期，再重跑比较。
+[Swift](SecretBox/SecretBoxTests/CaptureParserGoldenTests.swift) 和[服务端测试](server/tests/test_capture_golden.py)读取[同一份语料](testsets/capture_golden.json)。按需修改[边缘案例](testsets/capture_edge_cases.json)、[五十个样本](server/docs/diverse_fifty_samples.json)、[人格场景](testsets/persona200/scenarios_200.json)或[生成脚本](testsets/build_capture_golden.py)中的手写案例，重新生成后审查差异。生成器保留手工维护的质量下限。
 
-## 文档截图
-
-设置 `SECRETBOX_DOCS_RENDER=1` 时，`SecretBoxTests/DocsScreenshotsTests` 用确定性的演示数据（InMemoryRecordStore，仅假凭据）渲染 `docs/screenshots/*.png`。仓库里的图片是真实 App 的 Retina 截图，所以生成器默认不覆盖它们。
-
-2026-11-26 已用隔离演示数据重生成 `vault-main.png` 和 `quick-capture.png`：密码在主动显示前遮蔽，捕获预览使用当前文案。其它已有截图已恢复，只有这两张文件发生变化。
-
-## persona-200 场景套件（服务器）
-
-套件使用 SQLite 在进程内运行 200 个合成粘贴与搜索场景。日常验证将数据库与报告写到新的临时目录，任一指标低于 `testsets/persona200/floors.json` 中的下限即失败。
-
-```bash
+```sh
+python3 testsets/build_capture_golden.py
+(cd server && python -m pytest tests/test_capture_golden.py tests/test_redaction.py -q)
 python3 server/scripts/run_persona_suite.py --out-dir "$(mktemp -d)"
 ```
 
-只有准备更新 [testsets/persona200](testsets/persona200/README.md) 中已跟踪的 `results_200.json` 和 `report.md` 时才省略 `--out-dir`，此时该目录也会留下数据库。显式指定 `--db` 会先删除该路径下的文件，只能使用可丢弃的路径。用 `--no-floors` 诊断的结果不能证明下限通过。
+共享样本变化时运行 Apple 单元测试。语料检查主秘密、模板、次要秘密、误报、编码形式泄漏、脱敏幂等性和 Swift 输出确定性。[人格场景套件](testsets/persona200/README.md)区分一次粘贴成功和必要补填后的存储检索结果。低于[仓库中的下限](testsets/persona200/floors.json)会失败。确认改进稳定后上调下限，增加案例时保留原有样本。
 
-## 组合回归
+## 部署验证
 
-```bash
-env -u DATABASE_URL -u SECRETBOX_TEST_DATABASE_URL ./scripts/test.sh
+执行 `(cd server && python -m pytest tests/test_installer.py -q)` 可离线验证安装器的版本检查与文件导出保护。完整部署验证使用本机 Docker Engine 28 及以上、Compose 2.20 及以上和 Python 3.10 及以上。[冒烟测试](scripts/test-deployment.py)使用随机项目名、临时回环端口及合成凭据，仅清理自身的容器、卷和本地测试镜像。不要指向自定义 Compose 配置或生产存储。
+
+```sh
+out=$(mktemp -d)
+python3 scripts/package-server.py --version test --output "$out"
+(cd "$out" && shasum -a 256 -c secretbox-server-test.tar.gz.sha256)
+tar -xzf "$out/secretbox-server-test.tar.gz" -C "$out"
+python3 scripts/test-deployment.py --root "$out/secretbox-server-test"
 ```
 
-该命令已包含 macOS 脚本、可用时的 lint、服务端与 MCP pytest 及 persona-200 下限检查。查看日志确认 lint 是否跳过。iOS 覆盖需单独运行 `./scripts/test-ios.sh`。
+覆盖就绪、非 root 运行、匿名拒绝、审计隔离、容器替换、令牌轮换、备份、拒绝覆盖、独立恢复与日志卫生。迁移变化还需运行 `(cd server && python -m pytest tests/test_manage.py tests/test_storage.py -q)`。独立回滚步骤见[运维指南](DEPLOYMENT.zh-CN.md)。
+
+## 持续集成
+
+[文档工作流](.github/workflows/docs.yml)在拉取请求和推送到 `main` 时检查本地链接与导航。[CI](.github/workflows/ci.yml)跳过纯文档变更，验证 Python 版本矩阵、Chrome、Mac 单元及 ZIP 打包测试、MCP 剪贴板、Swift 契约，以及从可复现的服务端安装包部署。依赖审计提供提示。[Apple 夜间工作流](.github/workflows/nightly.yml)分别运行 Mac 功能测试、快照及 iOS 模拟器测试，快照比较失败时保留候选图。

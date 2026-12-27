@@ -1,17 +1,17 @@
 from __future__ import annotations
 
-import base64
 import hashlib
 import hmac
 import json
 import re
 from dataclasses import dataclass
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qsl, unquote, urlparse
 
 from argon2 import PasswordHasher
 from cryptography.fernet import Fernet
 
 from .config import settings
+from .schemas import TOTPPayload
 
 password_hasher = PasswordHasher()
 fernet = Fernet(settings.encryption_key.encode("utf-8"))
@@ -28,24 +28,10 @@ class ProtectedSecret:
     password_fingerprint: str
 
 
-def summarize_password_shape(password: str) -> dict[str, object]:
-    return {
-        "length": len(password),
-        "has_upper": any(ch.isupper() for ch in password),
-        "has_lower": any(ch.islower() for ch in password),
-        "has_digit": any(ch.isdigit() for ch in password),
-        "has_symbol": any(not ch.isalnum() for ch in password),
-    }
-
-
 def protect_password(password: str) -> ProtectedSecret:
     password_hash = password_hasher.hash(password)
-    password_fingerprint = hmac.new(
-        settings.fingerprint_key.encode("utf-8"),
-        password.encode("utf-8"),
-        hashlib.sha256,
-    ).hexdigest()
-    encrypted_password = fernet.encrypt(password.encode("utf-8")).decode("utf-8")
+    password_fingerprint = query_fingerprint(password)
+    encrypted_password = encrypt_text(password)
     return ProtectedSecret(
         encrypted_password=encrypted_password,
         password_hash=password_hash,
@@ -53,8 +39,16 @@ def protect_password(password: str) -> ProtectedSecret:
     )
 
 
+def encrypt_text(plaintext: str) -> str:
+    return fernet.encrypt(plaintext.encode()).decode("ascii")
+
+
+def decrypt_text(ciphertext: str) -> str:
+    return fernet.decrypt(ciphertext.encode("ascii")).decode()
+
+
 def decrypt_password(encrypted_password: str) -> str:
-    return fernet.decrypt(encrypted_password.encode("utf-8")).decode("utf-8")
+    return decrypt_text(encrypted_password)
 
 
 def query_fingerprint(query: str) -> str:
@@ -67,12 +61,12 @@ def query_fingerprint(query: str) -> str:
 
 def encrypt_totp(payload: dict[str, object]) -> str:
     """Fernet-encrypt a TOTP payload dict for the `totp_encrypted` column."""
-    return fernet.encrypt(json.dumps(payload).encode("utf-8")).decode("utf-8")
+    return encrypt_text(json.dumps(payload))
 
 
 def decrypt_totp(encrypted: str) -> dict[str, object] | None:
     try:
-        return json.loads(fernet.decrypt(encrypted.encode("utf-8")).decode("utf-8"))
+        return json.loads(decrypt_text(encrypted))
     except Exception:
         return None
 
@@ -88,7 +82,7 @@ def scrub_totp_uris(text: str) -> tuple[str, dict[str, object] | None]:
         return text, None
 
     scrubbed = _TOTP_URI_PATTERN.sub("", text).strip()
-    return (scrubbed if scrubbed else text), parse_totp_uri(match.group(0))
+    return scrubbed, parse_totp_uri(match.group(0))
 
 
 def parse_totp_uri(uri: str) -> dict[str, object] | None:
@@ -99,7 +93,7 @@ def parse_totp_uri(uri: str) -> dict[str, object] | None:
         parsed = urlparse(uri)
     except ValueError:
         return None
-    if parsed.scheme.lower() != "otpauth" or (parsed.hostname or "").lower() != "totp":
+    if parsed.scheme.lower() != "otpauth" or parsed.netloc.lower() != "totp" or parsed.fragment:
         return None
 
     label = unquote(parsed.path.lstrip("/"))
@@ -113,33 +107,24 @@ def parse_totp_uri(uri: str) -> dict[str, object] | None:
         else:
             account = label
 
-    query = parse_qs(parsed.query)
-    secret = (query.get("secret") or [None])[0]
-    if not secret:
-        return None
-    normalized = secret.replace(" ", "").replace("-", "").upper()
-    padded = normalized + "=" * ((8 - len(normalized) % 8) % 8)
+    # Match the Apple client. Do not guess a different algorithm or period
+    # for a malformed URI, or accept two conflicting setup keys.
+    params = {}
     try:
-        base64.b32decode(padded)
-    except Exception:
+        for key, value in parse_qsl(parsed.query, keep_blank_values=True, max_num_fields=64):
+            key = key.lower()
+            if key not in {"secret", "issuer", "algorithm", "period", "digits"}:
+                continue
+            if key in params:
+                return None
+            params[key] = value
+        return TOTPPayload(
+            secret=params.get("secret", ""),
+            issuer=params.get("issuer") or issuer,
+            account=account,
+            digits=int(params.get("digits", "6")),
+            period=int(params.get("period", "30")),
+            algorithm=params.get("algorithm", "SHA1").upper(),
+        ).model_dump(mode="json")
+    except ValueError:
         return None
-
-    def _int_param(name: str, default: int, low: int, high: int) -> int:
-        try:
-            value = int((query.get(name) or [default])[0])
-        except (TypeError, ValueError):
-            return default
-        return value if low <= value <= high else default
-
-    algorithm = ((query.get("algorithm") or ["SHA1"])[0] or "SHA1").upper()
-    if algorithm not in {"SHA1", "SHA256", "SHA512"}:
-        algorithm = "SHA1"
-
-    return {
-        "secret": normalized,
-        "issuer": (query.get("issuer") or [issuer])[0] or issuer,
-        "account": account,
-        "digits": _int_param("digits", 6, 6, 8),
-        "period": _int_param("period", 30, 15, 120),
-        "algorithm": algorithm,
-    }

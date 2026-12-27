@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 from .models import VaultRecord
 from .security import decrypt_password
@@ -171,7 +171,7 @@ def audit_vault(records: list[VaultRecord], *, stale_days: int = 180) -> dict:
     score_sum = 0
     undecryptable = 0
     reuse_groups: dict[str, list[dict]] = {}
-    stale_cutoff = datetime.utcnow() - timedelta(days=stale_days)
+    stale_cutoff = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(days=stale_days)
 
     for record in records:
         try:
@@ -179,6 +179,8 @@ def audit_vault(records: list[VaultRecord], *, stale_days: int = 180) -> dict:
         except Exception:
             undecryptable += 1
             continue
+        if not plaintext:
+            continue  # TOTP-only entries do not participate in password scores.
         verdict = password_strength(plaintext)
         identity = _record_identity(record)
         entry = {
@@ -205,7 +207,7 @@ def audit_vault(records: list[VaultRecord], *, stale_days: int = 180) -> dict:
             record.updated_at is not None and record.updated_at.replace(tzinfo=None) < stale_cutoff
         )
         if entry["stale"]:
-            entry["stale_days"] = (datetime.utcnow() - record.updated_at.replace(tzinfo=None)).days
+            entry["stale_days"] = (datetime.now(timezone.utc).replace(tzinfo=None) - record.updated_at.replace(tzinfo=None)).days
 
     reused_records = 0
     for members in reuse_groups.values():
@@ -267,7 +269,7 @@ def audit_vault(records: list[VaultRecord], *, stale_days: int = 180) -> dict:
     total = len(per_record)
     findings.sort(key=lambda finding: {"high": 0, "medium": 1, "low": 2, "info": 3}.get(finding["severity"], 4))
     return {
-        "generated_at": datetime.utcnow(),
+        "generated_at": datetime.now(timezone.utc),
         "stale_days": stale_days,
         "summary": {
             "total": total,
@@ -337,7 +339,7 @@ def organization_report(records: list[VaultRecord]) -> dict:
     ]
 
     return {
-        "generated_at": datetime.utcnow(),
+        "generated_at": datetime.now(timezone.utc),
         "total": len(records),
         "by_type": by_type,
         "by_template": by_template,

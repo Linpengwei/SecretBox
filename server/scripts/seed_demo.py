@@ -10,7 +10,9 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from app.database import Base, SessionLocal, engine, migrate_sqlite
+from app.config import settings
+from app.database import SessionLocal
+from app.maintenance import initialize_storage
 from app.models import VaultRecord
 from app.schemas import VaultFieldPayload
 from app.security import protect_password
@@ -93,8 +95,9 @@ DEMO_RECORDS = [
 
 
 def main() -> None:
-    Base.metadata.create_all(bind=engine)
-    migrate_sqlite()
+    if not settings.allow_dev_defaults:
+        raise SystemExit("Seed only a disposable development database with SECRETBOX_DEV=1.")
+    initialize_storage()
     created = 0
     skipped = 0
 

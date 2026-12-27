@@ -23,9 +23,15 @@ enum TOTPEngine {
         var data = Data()
         data.reserveCapacity(input.count * 5 / 8)
 
+        var padded = false
+        var symbols = 0
         for character in input {
-            if character == "=" || character.isWhitespace { continue }
-            guard let value = lookup[Character(character.uppercased())] else { return nil }
+            if character.isWhitespace || character == "-" { continue }
+            if character == "=" { padded = true; continue }
+            // A Unicode character can uppercase to several letters. Converting
+            // that string to a single Character would trap during editing.
+            guard !padded, character.isASCII, let value = lookup[Character(character.uppercased())] else { return nil }
+            symbols += 1
             accumulator = (accumulator << 5) | Int(value)
             bitCount += 5
             if bitCount >= 8 {
@@ -33,14 +39,17 @@ enum TOTPEngine {
                 data.append(UInt8((accumulator >> bitCount) & 0xFF))
             }
         }
+        guard [0, 2, 4, 5, 7].contains(symbols % 8) else { return nil }
         return data.isEmpty ? nil : data
     }
 
     /// RFC 4226 dynamic truncation over the HMAC digest of the time-step
     /// counter. Returns a zero-padded code of `secret.digits` digits.
     static func code(for secret: TOTPSecret, at date: Date) -> String? {
-        let period = max(1, secret.period)
-        guard let keyData = base32Decode(secret.secret) else { return nil }
+        guard (6...8).contains(secret.digits), (15...120).contains(secret.period),
+              date.timeIntervalSince1970 >= 0, date.timeIntervalSince1970.isFinite,
+              let keyData = base32Decode(secret.secret) else { return nil }
+        let period = secret.period
         let counter = UInt64(date.timeIntervalSince1970 / Double(period)).bigEndian
         let message = withUnsafeBytes(of: counter) { Data($0) }
         let key = SymmetricKey(data: keyData)
@@ -87,13 +96,18 @@ extension TOTPSecret {
         if trimmed.lowercased().hasPrefix("otpauth://") {
             return TOTPEngine.parseOTPAuthURI(trimmed)
         }
-        let normalized = String(trimmed.filter { !$0.isWhitespace }).uppercased()
-        guard TOTPEngine.base32Decode(normalized) != nil else { return nil }
-        return TOTPSecret(secret: normalized)
+        guard let seed = TOTPEngine.normalizedInputSeed(trimmed) else { return nil }
+        return TOTPSecret(secret: seed.uppercased())
     }
 }
 
 extension TOTPEngine {
+    fileprivate static func normalizedInputSeed(_ input: String) -> String? {
+        guard base32Decode(input) != nil else { return nil }
+        let value = String(input.filter { !$0.isWhitespace && $0 != "-" && $0 != "=" })
+        return value.count >= 8 ? value : nil
+    }
+
     /// Parses the Google Key URI format:
     /// `otpauth://totp/Issuer:account?secret=...&issuer=...&digits=6&period=30&algorithm=SHA1`
     /// Counter-based `otpauth://hotp` URIs are rejected (out of scope).
@@ -104,7 +118,8 @@ extension TOTPEngine {
         let sanitized = trimmed.replacingOccurrences(of: " ", with: "%20")
         guard let url = URL(string: sanitized),
               url.scheme?.lowercased() == "otpauth",
-              url.host?.lowercased() == "totp" else { return nil }
+              url.host?.lowercased() == "totp", url.user == nil, url.password == nil,
+              url.port == nil, url.fragment == nil else { return nil }
 
         var labelIssuer: String?
         var labelAccount: String?
@@ -124,17 +139,23 @@ extension TOTPEngine {
         var period = 30
         var algorithm = TOTPAlgorithm.sha1
         var paramIssuer: String?
+        var consumed = Set<String>()
         for item in components?.queryItems ?? [] {
-            let value = item.value?.removingPercentEncoding
-            switch item.name.lowercased() {
+            let name = item.name.lowercased()
+            guard ["secret", "digits", "period", "algorithm", "issuer"].contains(name) else { continue }
+            guard consumed.insert(name).inserted, let value = item.value else { return nil }
+            switch name {
             case "secret":
-                secret = value
+                secret = normalizedInputSeed(value)
             case "digits":
-                if let parsed = value.flatMap(Int.init) { digits = parsed }
+                guard let parsed = Int(value) else { return nil }
+                digits = parsed
             case "period":
-                if let parsed = value.flatMap(Int.init) { period = parsed }
+                guard let parsed = Int(value) else { return nil }
+                period = parsed
             case "algorithm":
-                if let parsed = value.flatMap({ TOTPAlgorithm(rawValue: $0.uppercased()) }) { algorithm = parsed }
+                guard let parsed = TOTPAlgorithm(rawValue: value.uppercased()) else { return nil }
+                algorithm = parsed
             case "issuer":
                 paramIssuer = value
             default:
@@ -142,8 +163,7 @@ extension TOTPEngine {
             }
         }
 
-        guard let secret, !secret.isEmpty,
-              TOTPEngine.base32Decode(secret) != nil,
+        guard let secret,
               (6...8).contains(digits),
               (15...120).contains(period) else { return nil }
         return TOTPSecret(

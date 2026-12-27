@@ -1,207 +1,209 @@
 #!/usr/bin/env python3
-"""Register the SecretBox MCP server into Claude Code, Claude Desktop,
-Codex CLI and OpenCode configs.
-
-Every config file is backed up next to itself (`.bak-<timestamp>`) before the
-first modification in a run. Re-running updates the existing entry in place.
-
-Usage:
-  scripts/setup_mcp.py --claude-code --codex --opencode --claude-desktop
-  scripts/setup_mcp.py --all          # register into every detected client
-  scripts/setup_mcp.py --remove --claude-code
+"""Register the local SecretBox stdio adapter. Run --dry-run before installation
+to see the affected paths. --check is read-only and returns nonzero on drift.
 """
-
 from __future__ import annotations
 
 import argparse
 import json
+import os
+import re
 import shutil
 import sys
-import time
+import tempfile
 from pathlib import Path
 
+try:
+    import tomllib
+except ImportError:  # Python 3.10 can use tomli (also installed with pytest).
+    try:
+        import tomli as tomllib
+    except ImportError:
+        tomllib = None
+
 HOME = Path.home()
-SERVER_FILE = Path(__file__).resolve().parent.parent / "mcp-server" / "secretbox_mcp.py"
-SERVER_CMD = ["python3", str(SERVER_FILE)]
-STAMP = time.strftime("%Y%m%d-%H%M%S")
+SERVER = Path(__file__).resolve().parents[1] / "mcp-server" / "secretbox_mcp.py"
+COMMAND = [sys.executable, str(SERVER)]
+CLIENTS = {
+    "claude-code": (HOME / ".claude.json", "claude"),
+    "claude-desktop": (HOME / "Library/Application Support/Claude/claude_desktop_config.json", None),
+    "codex": (Path(os.getenv("CODEX_HOME") or HOME / ".codex") / "config.toml", "codex"),
+    "opencode": (Path(os.getenv("XDG_CONFIG_HOME") or HOME / ".config") / "opencode/opencode.json", "opencode"),
+}
 
 
-def backup(path: Path) -> None:
-    if path.exists():
-        target = path.with_name(path.name + f".bak-{STAMP}")
-        shutil.copy2(path, target)
-        print(f"  backup: {target}")
-
-
-def write_json_merge(path: Path, mutate) -> None:
-    data = {}
-    if path.exists():
-        try:
-            data = json.loads(path.read_text())
-        except json.JSONDecodeError:
-            print(f"  ERROR: {path} is not valid JSON; skipping (fix it manually).")
-            return False
-    before = json.dumps(data, sort_keys=True)
-    mutate(data)
-    if json.dumps(data, sort_keys=True) == before:
-        print(f"  already configured: {path}")
+def detected(name: str) -> bool:
+    path, program = CLIENTS[name]
+    if path.exists() or (program and shutil.which(program)):
         return True
-    backup(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, indent=2) + "\n")
-    print(f"  updated: {path}")
-    return True
+    if name == "claude-desktop":
+        return path.parent.is_dir() or Path("/Applications/Claude.app").exists()
+    return name == "opencode" and path.with_suffix(".jsonc").exists()
 
 
-def register_claude_code() -> bool:
-    # Registration is a plain `mcpServers` entry in ~/.claude.json — the same
-    # thing `claude mcp add` writes — so no subprocess is needed.
-    print("[claude-code]")
-    config = HOME / ".claude.json"
-    return write_json_merge(config, lambda data: data.setdefault("mcpServers", {}).update({
-        "secretbox": {"command": "python3", "args": [str(SERVER_FILE)]},
-    }))
-
-
-def register_claude_desktop() -> bool:
-    print("[claude-desktop]")
-    config = HOME / "Library" / "Application Support" / "Claude" / "claude_desktop_config.json"
-    return write_json_merge(config, lambda data: data.setdefault("mcpServers", {}).update({
-        "secretbox": {"command": "python3", "args": [str(SERVER_FILE)]},
-    }))
-
-
-def toml_quote(value: str) -> str:
-    """Escape a string for a basic TOML double-quoted string."""
-    return value.replace("\\", "\\\\").replace('"', '\\"')
-
-
-def register_codex() -> bool:
-    print("[codex]")
-    config = HOME / ".codex" / "config.toml"
-    section = "[mcp_servers.secretbox]"
-    entry = (
-        f"{section}\n"
-        f'command = "python3"\n'
-        f'args = ["{toml_quote(str(SERVER_FILE))}"]\n'
-    )
-    text = config.read_text() if config.exists() else ""
-    if str(SERVER_FILE) in text and section in text:
-        print(f"  already configured: {config}")
-        return True
-    backup(config)
-    config.parent.mkdir(parents=True, exist_ok=True)
-    if section in text:
-        # Replace the existing section block up to the next section header.
-        lines = text.splitlines(keepends=True)
-        start = next(i for i, line in enumerate(lines) if line.strip() == section)
-        end = len(lines)
-        for i in range(start + 1, len(lines)):
-            if lines[i].strip().startswith("["):
-                end = i
-                break
-        lines[start:end] = [entry]
-        config.write_text("".join(lines))
+def edit_json(text: str, opencode: bool, remove: bool, version: str = "auto") -> str:
+    data = json.loads(text) if text.strip() else {}
+    key = "mcp" if opencode else "mcpServers"
+    if not isinstance(data, dict) or not isinstance(data.get(key, {}), dict):
+        raise ValueError("unexpected JSON config")
+    servers = data.setdefault(key, {})
+    if opencode:
+        # Never mix a v1 server map with the v2 mcp.servers container.
+        v1 = any(isinstance(entry, dict) and ("type" in entry or "command" in entry or "url" in entry)
+                 for name, entry in servers.items() if name != "servers")
+        v2 = "servers" in servers
+        if (v1 and (v2 or version == "2")) or (v2 and version == "1"):
+            raise ValueError("conflicting OpenCode configuration versions")
+        if not v1 and version != "1":
+            servers = servers.setdefault("servers", {})
+            if not isinstance(servers, dict):
+                raise ValueError("unexpected OpenCode server map")
+    if remove:
+        if "secretbox" not in servers:
+            return text
+        del servers["secretbox"]
     else:
-        with config.open("a") as handle:
-            if text and not text.endswith("\n"):
-                handle.write("\n")
-            handle.write("\n" + entry)
-    print(f"  updated: {config}")
-    return True
+        original = servers.get("secretbox", {})
+        if not isinstance(original, dict) or "url" in original:
+            raise ValueError("unexpected server entry")
+        updated = dict(original)
+        if opencode:
+            updated.update(type="local", command=COMMAND)
+            # Both releases autostart local servers. Retain any explicit
+            # v1 enabled or v2 disabled flag set by the operator.
+        else:
+            updated.update(command=COMMAND[0], args=COMMAND[1:])
+        if updated == original:
+            return text
+        servers["secretbox"] = updated
+    return json.dumps(data, indent=2, ensure_ascii=False) + "\n"
 
 
-def register_opencode() -> bool:
-    print("[opencode]")
-    json_config = HOME / ".config" / "opencode" / "opencode.json"
-    jsonc_config = HOME / ".config" / "opencode" / "opencode.jsonc"
-    if jsonc_config.exists() and not json_config.exists():
-        print(f"  ERROR: {jsonc_config} (JSONC) found — add this manually:\n"
-              '    "mcp": { "secretbox": { "type": "local",\n'
-              f'        "command": [{{"python3", "{SERVER_FILE}"}}, "enabled": true }}\n'
-              "  (see mcp-server/README.md)")
+def edit_codex(text: str, remove: bool) -> str:
+    """Edit only our two settings. Validate the entire semantic diff when
+    modifying existing TOML, including multiline values and nested tables.
+    """
+    if text.strip() and not tomllib:
+        raise ValueError("TOML validation requires Python 3.11+ or tomli")
+    data = tomllib.loads(text) if text.strip() else {}
+    servers = data.setdefault("mcp_servers", {})
+    if not isinstance(servers, dict):
+        raise ValueError("unexpected TOML config")
+    if remove and "secretbox" not in servers:
+        return text
+    entry = servers.setdefault("secretbox", {})
+    if not isinstance(entry, dict) or ("url" in entry and not remove):
+        raise ValueError("unexpected TOML entry")
+    if remove:
+        del servers["secretbox"]
+        if not servers and not re.search(r"(?m)^\s*\[mcp_servers\]", text):
+            del data["mcp_servers"]
+    else:
+        if entry.get("command") == COMMAND[0] and entry.get("args") == COMMAND[1:]:
+            return text
+        entry.update(command=COMMAND[0], args=COMMAND[1:])
+
+    header = "[mcp_servers.secretbox]"
+    settings = [
+        "command = " + json.dumps(COMMAND[0], ensure_ascii=False) + "\n",
+        "args = " + json.dumps(COMMAND[1:], ensure_ascii=False) + "\n",
+    ]
+    output = []
+    active = drop = found = False
+    for line in text.splitlines(keepends=True):
+        if line.lstrip().startswith("["):
+            name = line.split("#", 1)[0].strip()
+            active = name == header
+            drop = remove and (active or name.startswith("[mcp_servers.secretbox."))
+            if active and not remove:
+                found = True
+                output.extend([line.rstrip("\r\n") + "\n", *settings])
+                continue
+        if drop or (active and re.match(r"\s*(?:command|args)\s*=", line)):
+            continue
+        output.append(line)
+    if not remove and not found:
+        output.extend(["\n" if text.endswith("\n") or not text else "\n\n", header + "\n", *settings])
+    result = "".join(output)
+    if tomllib and tomllib.loads(result) != data:
+        raise ValueError("unexpected TOML edit")
+    return result
+
+
+def save(path: Path, text: str, previous: bytes | None) -> None:
+    path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+        temp = Path(stream.name)
+    try:
+        temp.write_text(text, encoding="utf-8")
+        if previous is not None:
+            if path.read_bytes() != previous:
+                raise ValueError("config changed while editing")
+            with tempfile.NamedTemporaryFile(dir=path.parent, prefix=path.name + ".bak-", delete=False) as backup:
+                backup.write(previous)
+                print("  backup", backup.name)
+            os.replace(temp, path)
+        else:
+            os.link(temp, path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def update(name: str, args: argparse.Namespace) -> bool:
+    path, _ = CLIENTS[name]
+    if name == "opencode" and path.with_suffix(".jsonc").exists():
+        print("OpenCode uses JSONC. Preserve its comments and edit the secretbox entry manually.")
+        if not args.remove:
+            print(edit_json("", True, False, args.opencode_version))
         return False
-    return write_json_merge(json_config, lambda data: data.setdefault("mcp", {}).update({
-        "secretbox": {"type": "local", "command": SERVER_CMD, "enabled": True},
-    }))
-
-
-def remove_from_json(path: Path, top_key: str) -> bool:
-    if not path.exists():
+    if path.is_symlink():
+        path = path.resolve(strict=True)
+    previous = path.read_bytes() if path.exists() else None
+    text = previous.decode() if previous is not None else ""
+    if name == "codex":
+        result = edit_codex(text, args.remove)
+    else:
+        result = edit_json(text, name == "opencode", args.remove, args.opencode_version)
+    if result == text:
+        print(name, "unchanged", path)
         return True
-
-    def mutate(data):
-        data.get(top_key, {}).pop("secretbox", None)
-
-    return write_json_merge(path, mutate)
-
-
-def remove_claude_code() -> bool:
-    print("[claude-code] remove")
-    return remove_from_json(HOME / ".claude.json", "mcpServers")
+    if args.check or args.dry_run:
+        print(name, "would remove" if args.remove else "would update", path)
+        return not args.check
+    save(path, result, previous)
+    print(name, "removed" if args.remove else "updated", path)
+    return True
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--claude-code", action="store_true")
-    parser.add_argument("--claude-desktop", action="store_true")
-    parser.add_argument("--codex", action="store_true")
-    parser.add_argument("--opencode", action="store_true")
-    parser.add_argument("--all", action="store_true", help="every installed/detectable client")
-    parser.add_argument("--remove", action="store_true", help="remove the registration instead")
+    for name in CLIENTS:
+        parser.add_argument("--" + name, action="store_true")
+    parser.add_argument("--opencode-version", choices=("auto", "1", "2"), default="auto",
+                        help="preserve the existing server map, default to v2 for a fresh config")
+    parser.add_argument("--all", action="store_true", help="only clients detected on this machine")
+    parser.add_argument("--remove", action="store_true", help="remove registration")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", action="store_true", help="preview paths without writing")
+    mode.add_argument("--check", action="store_true", help="verify registration without writing")
     args = parser.parse_args()
-
-    if not SERVER_FILE.exists():
-        print(f"missing server: {SERVER_FILE}")
-        return 2
-
-    selected = {
-        "claude-code": args.claude_code or args.all,
-        "claude-desktop": args.claude_desktop or args.all,
-        "codex": args.codex or args.all,
-        "opencode": args.opencode or args.all,
-    }
-    if not any(selected.values()):
-        parser.print_help()
-        return 2
-
-    ok = True
-    if selected["claude-code"]:
-        ok &= remove_claude_code() if args.remove else register_claude_code()
-    if selected["claude-desktop"]:
-        if args.remove:
-            ok &= remove_from_json(HOME / "Library" / "Application Support" / "Claude"
-                                   / "claude_desktop_config.json", "mcpServers")
-        else:
-            ok &= register_claude_desktop()
-    if selected["codex"]:
-        if args.remove:
-            # TOML removal: drop the section textually.
-            config = HOME / ".codex" / "config.toml"
-            if config.exists():
-                text = config.read_text()
-                if "[mcp_servers.secretbox]" in text:
-                    backup(config)
-                    lines = text.splitlines(keepends=True)
-                    start = next(i for i, line in enumerate(lines)
-                                 if line.strip() == "[mcp_servers.secretbox]")
-                    end = len(lines)
-                    for i in range(start + 1, len(lines)):
-                        if lines[i].strip().startswith("["):
-                            end = i
-                            break
-                    del lines[start:end]
-                    config.write_text("".join(lines))
-            print("  removed from codex config (if present)")
-        else:
-            ok &= register_codex()
-    if selected["opencode"]:
-        if args.remove:
-            ok &= remove_from_json(HOME / ".config" / "opencode" / "opencode.json", "mcp")
-        else:
-            ok &= register_opencode()
-
-    return 0 if ok else 1
+    selected = [name for name in CLIENTS if getattr(args, name.replace("-", "_")) or (args.all and detected(name))]
+    if not selected:
+        parser.error("No clients selected or detected. Specify a client such as --codex.")
+    if not args.remove and not SERVER.is_file():
+        parser.error(f"Missing server file {SERVER}")
+    success = True
+    for name in selected:
+        try:
+            success &= update(name, args)
+        except (OSError, ValueError, TypeError) as error:
+            # Config parsers can quote API keys. Do not echo their input.
+            reason = "Use Python 3.11+ or install tomli to edit TOML." if name == "codex" and not tomllib else (
+                "Check permissions, syntax and any custom SecretBox settings."
+            )
+            print(f"{name} failed ({type(error).__name__}). {reason}", file=sys.stderr)
+            success = False
+    return 0 if success else 1
 
 
 if __name__ == "__main__":

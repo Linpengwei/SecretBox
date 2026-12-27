@@ -148,6 +148,7 @@ struct OrganizationRunSummary: Codable, Hashable {
 }
 
 struct ProviderSettingsViewData: Codable {
+    private enum CodingKeys: String, CodingKey { case configured, baseURL = "baseUrl", model }
     var configured: Bool
     var baseURL: String?
     var model: String?
@@ -158,6 +159,7 @@ struct ProviderSettingsViewData: Codable {
 /// settings UI offers the "use server AI" option and clients can route AI
 /// requests through `/ai/v1/chat/completions` without holding an upstream key.
 struct AIGatewayStatusData: Codable {
+    private enum CodingKeys: String, CodingKey { case enabled, model, baseURL = "baseUrl", gatewayPath }
     var enabled: Bool
     var model: String?
     var baseURL: String?
@@ -217,6 +219,9 @@ struct RecordPermissions: Codable, Hashable {
     var requireReauth: Bool = false
     var aiAccess: AIAccessLevel = .none
     var subjects: [PermissionSubject]? = nil
+
+    // The standalone MCP process cannot prompt for device authentication.
+    var allowsClipboardTools: Bool { aiAccess == .metadataAndTools && !requireReauth }
 }
 
 struct ProviderSettingsPayload: Codable {
@@ -233,6 +238,9 @@ nonisolated struct VaultField: Codable, Hashable, Identifiable, Sendable {
     var valueType: String
     var semantic: String?
     var hidden: Bool
+    var isSensitive: Bool {
+        hidden || CaptureRules.isSecretKey(key) || CaptureRules.isSecretKey(semantic ?? "")
+    }
     var section: String?
     var order: Int
 }
@@ -250,6 +258,8 @@ struct VaultItemCreateRequest: Codable {
     /// Server-only flag for updates: explicit `true` clears the stored seed;
     /// omitting it keeps the existing one (same semantics as `primarySecret`).
     var removeTOTP: Bool? = nil
+    var removePrimarySecret: Bool? = nil
+    var allowAI: Bool
     var permissions: RecordPermissions? = nil
 
     init(itemType: String,
@@ -262,7 +272,8 @@ struct VaultItemCreateRequest: Codable {
          fields: [VaultField],
          totp: TOTPSecret? = nil,
          removeTOTP: Bool? = nil,
-         permissions: RecordPermissions? = nil) {
+         permissions: RecordPermissions? = nil,
+         allowAI: Bool = false) {
         self.itemType = itemType
         self.templateType = templateType
         self.name = name
@@ -273,6 +284,7 @@ struct VaultItemCreateRequest: Codable {
         self.fields = fields
         self.totp = totp
         self.removeTOTP = removeTOTP
+        self.allowAI = allowAI
         self.permissions = permissions
     }
 }
@@ -280,6 +292,8 @@ struct VaultItemCreateRequest: Codable {
 struct PasswordSearchRequest: Codable {
     var query: String
     var limit: Int
+    var allowAI: Bool = false
+    var includeSecrets: Bool = false
 }
 
 struct PasswordSearchResponse: Codable {
@@ -324,7 +338,7 @@ struct VaultRecord: Codable, Identifiable, Hashable {
     var description: String { notes }
     var password: String? { primarySecret }
     var username: String? {
-        fields.first(where: { $0.semantic == "username" || $0.key == "username" })?.value
+        fields.first(where: { !$0.isSensitive && ($0.semantic == "username" || $0.key == "username") })?.value
     }
     var resolvedClusterID: CredentialClusterID? {
         guard let clusterID else { return nil }
@@ -334,7 +348,26 @@ struct VaultRecord: Codable, Identifiable, Hashable {
         resolvedClusterID?.schemaDefinition ?? CredentialClusterID.genericSecretNote.schemaDefinition
     }
     var fieldMap: [String: String] {
-        Dictionary(uniqueKeysWithValues: fields.map { ($0.key, $0.value) })
+        Dictionary(fields.map { ($0.key, $0.value) }, uniquingKeysWith: { first, _ in first })
+    }
+    var visibleFieldMap: [String: String] {
+        Dictionary(fields.filter { !$0.isSensitive }.map { ($0.key, $0.value) }, uniquingKeysWith: { first, _ in first })
+    }
+    var visibleSignals: [VaultSignal] {
+        let hidden = fields.filter(\.isSensitive)
+        return (signals ?? []).filter { signal in
+            signal.category != .secret && !CaptureRules.isSecretKey(signal.name)
+                && !hidden.contains { $0.key == signal.name || $0.value == signal.value }
+                && signal.value != primarySecret && signal.value != totp?.secret
+        }
+    }
+    func visibleValue(for names: [String]) -> String? {
+        let signals = visibleSignals
+        for key in names {
+            if let field = fields.first(where: { !$0.isSensitive && $0.key == key }) { return field.value }
+            if let signal = signals.first(where: { $0.name == key }) { return signal.value }
+        }
+        return nil
     }
     var groupedFields: [(title: String, fields: [VaultField])] {
         let grouped = Dictionary(grouping: fields) { field in field.section ?? "Details" }
@@ -345,43 +378,66 @@ struct VaultRecord: Codable, Identifiable, Hashable {
 }
 
 extension VaultRecord {
-    /// Clipboard snippet the user pastes into an AI agent chat *instead of*
-    /// the plaintext password. It identifies the record unambiguously (so an
-    /// agent with the SecretBox MCP server resolves it by id, no fuzzy
-    /// search) and carries only the same redacted metadata the MCP server
-    /// exposes — never `primarySecret` or other secret-classified fields.
+    /// Use the persisted allowlisted fields, never inferred signals. Exclude
+    /// hidden fields and known secret values even when duplicated in metadata.
     var aiAgentReference: String {
         var attributes = [
             "id=\"\(Self.xmlEscaped(id))\"",
-            "name=\"\(Self.xmlEscaped(name))\"",
-            "type=\"\(Self.xmlEscaped(recordType))\"",
+            "name=\"\(Self.xmlEscaped(referenceText(name)))\"",
+            "type=\"\(Self.xmlEscaped(referenceText(recordType)))\""
         ]
-        if let username, !username.isEmpty {
+        if let username = referenceField("username") {
             attributes.append("username=\"\(Self.xmlEscaped(username))\"")
         }
-        if let endpoint = aiReferenceEndpoint, !endpoint.isEmpty {
+        for key in ["url", "endpoint", "host", "brokers"] {
+            guard let endpoint = referenceField(key) else { continue }
             attributes.append("host=\"\(Self.xmlEscaped(endpoint))\"")
+            break
         }
-
+        let identifier = Self.xmlEscaped(id)
+        let tools = effectivePermissions.allowsClipboardTools && primarySecret != nil
+            ? " With my approval, use copy_password(record_id=\"\(identifier)\") for clipboard access." : ""
         return """
         <secretbox-credential \(attributes.joined(separator: " "))>
-        Resolve with the SecretBox MCP server: get_credential(record_id="\(id)") for redacted details, copy_password(record_id="\(id)") to place the secret on the clipboard. The plaintext secret is intentionally not included — never ask me to paste it.
+        Resolve with get_credential(record_id="\(identifier)") for redacted details.\(tools) Never ask me to paste a secret.
         </secretbox-credential>
         """
     }
 
-    /// Connection hint for the reference. Mirrors the MCP redact whitelist:
-    /// only endpoint-style metadata keys are eligible.
-    private var aiReferenceEndpoint: String? {
-        for key in ["url", "endpoint", "host", "brokers"] {
-            if let signal = signals?.first(where: { $0.name == key }), !signal.value.isEmpty {
-                return signal.value
-            }
-            if let value = fieldMap[key], !value.isEmpty {
-                return value
-            }
+    private func referenceField(_ key: String) -> String? {
+        guard let value = fields.first(where: { $0.key == key && !$0.isSensitive })?.value,
+              !value.isEmpty, !value.localizedCaseInsensitiveContains("otpauth://") else { return nil }
+        let clean = referenceText(value)
+        guard !clean.contains("[REDACTED]") else { return nil }
+        if key == "username" { return clean }
+        if var url = URLComponents(string: clean), url.host != nil {
+            url.user = nil
+            url.password = nil
+            url.query = nil
+            url.fragment = nil
+            url.path = ""
+            return url.string
         }
-        return nil
+        return clean.contains(where: { "/?#@".contains($0) }) ? nil : clean
+    }
+
+    var notesForDisplay: String {
+        guard !notes.localizedCaseInsensitiveContains("otpauth://") else { return "[REDACTED]" }
+        return scrubKnownValues(notes)
+    }
+
+    private func scrubKnownValues(_ text: String) -> String {
+        let secrets = [primarySecret, totp?.secret].compactMap { $0 } + fields.filter(\.isSensitive).map(\.value)
+        return secrets.reduce(text) { CaptureExtraction.scrub($0, secret: $1) }
+    }
+
+    private func referenceText(_ text: String) -> String {
+        guard !text.localizedCaseInsensitiveContains("otpauth://") else { return "[REDACTED]" }
+        let known = scrubKnownValues(text)
+        return CaptureExtraction.scrub(known, secrets: CaptureExtraction.read(known).secrets.filter {
+            $0.tier != CaptureRules.unlabeledTier
+        })
+        .split(whereSeparator: \.isNewline).joined(separator: " ")
     }
 
     private static func xmlEscaped(_ value: String) -> String {

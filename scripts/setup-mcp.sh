@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Register the SecretBox MCP server into agent CLIs (thin wrapper).
-#   scripts/setup-mcp.sh --all        # every requested client
+#   scripts/setup-mcp.sh --all --dry-run  # preview detected clients
 #   scripts/setup-mcp.sh --claude-code --codex --opencode --claude-desktop
 #   scripts/setup-mcp.sh --remove --all
 set -euo pipefail
