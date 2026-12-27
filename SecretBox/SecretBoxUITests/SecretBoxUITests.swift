@@ -27,8 +27,8 @@ final class SecretBoxUITests: XCTestCase {
         button.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
         #else
         let button = app.buttons[id].firstMatch
-        XCTAssertTrue(button.waitForExistence(timeout: 8))
-        activate(button)
+        XCTAssertTrue(button.wait(for: \.isHittable, toEqual: true, timeout: 8))
+        button.click()
         #endif
     }
 

@@ -50,7 +50,7 @@ final class DocsScreenshotsTests: XCTestCase {
     private func save<V: View>(_ view: V, size: CGSize, appearance: NSAppearance? = nil, named name: String) throws {
         let directory = Self.screenshotsDirectory
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let image = SnapshotLite.render(view.frame(width: size.width, height: size.height), size: size, appearance: appearance)
+        let (image, _) = SnapshotLite.render(view.frame(width: size.width, height: size.height), size: size, appearance: appearance)
         let data = try XCTUnwrap(SnapshotLite.pngData(image))
         try data.write(to: directory.appendingPathComponent("\(name).png"))
     }

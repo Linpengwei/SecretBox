@@ -9,16 +9,25 @@ struct SearchVaultView: View {
 
     var body: some View {
         #if os(macOS)
-        HSplitView {
-            vaultSidebar
-                .frame(minWidth: 220, idealWidth: 236, maxWidth: 252)
+        // Fit the whole split view before positioning the window's trailing
+        // toolbar items. Keep the full detail width on larger displays.
+        let sidebarMinimum: CGFloat = 220
+        let browserMinimum: CGFloat = 320
+        let detailMinimum: CGFloat = 400
+        let otherColumns = sidebarMinimum + browserMinimum + 2 // two dividers
+        GeometryReader { proxy in
+            HSplitView {
+                vaultSidebar
+                    .frame(minWidth: sidebarMinimum, idealWidth: 236, maxWidth: 252)
 
-            itemBrowser
-                .frame(minWidth: 320, idealWidth: 360, maxWidth: 420)
+                itemBrowser
+                    .frame(minWidth: browserMinimum, idealWidth: 360, maxWidth: 420)
 
-            itemDetail
-                .frame(minWidth: 560)
+                itemDetail
+                    .frame(minWidth: min(560, max(detailMinimum, proxy.size.width - otherColumns)))
+            }
         }
+        .frame(minWidth: otherColumns + detailMinimum, minHeight: 420)
         .background(windowBackground)
         .onChange(of: model.searchFocusToken) { _, _ in
             isSearchFocused = true
@@ -458,6 +467,19 @@ struct SearchVaultView: View {
     }
 
     private var detailHeader: some View {
+        #if os(macOS)
+        ViewThatFits(in: .horizontal) {
+            detailActions
+            detailActions.labelStyle(.iconOnly)
+        }
+        #else
+        detailActions
+            .labelStyle(.iconOnly)
+            .controlSize(.large)
+        #endif
+    }
+
+    private var detailActions: some View {
         HStack(spacing: 8) {
             #if os(macOS)
             quickCaptureButton
@@ -467,10 +489,6 @@ struct SearchVaultView: View {
             copyAIRefButton
             copyPasswordButton
         }
-        #if os(iOS)
-        .labelStyle(.iconOnly)
-        .controlSize(.large)
-        #endif
     }
 
     private var quickCaptureButton: some View {
@@ -492,6 +510,7 @@ struct SearchVaultView: View {
             }
             .buttonStyle(.bordered)
             .disabled(selectedRecord.effectivePermissions.readOnly)
+            .help("Edit")
             .accessibilityIdentifier("detail.edit")
         }
     }
@@ -506,6 +525,7 @@ struct SearchVaultView: View {
                 }
             }
             .buttonStyle(.borderedProminent)
+            .help("Copy password")
             .accessibilityIdentifier("detail.copyPassword")
         }
     }
@@ -528,6 +548,7 @@ struct SearchVaultView: View {
                 }
             }
             .buttonStyle(.bordered)
+            .help("Copy AI reference")
             .accessibilityIdentifier("detail.copyAIRef")
             .confirmationDialog(
                 "This record is not shared with AI yet",

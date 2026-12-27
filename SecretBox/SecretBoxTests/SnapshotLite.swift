@@ -9,7 +9,9 @@ import XCTest
 enum SnapshotLite {
     static var precision: Double { 0.98 }
 
-    static func render<V: View>(_ view: V, size: CGSize, appearance: NSAppearance? = nil) -> NSImage {
+    static func render<V: View>(
+        _ view: V, size: CGSize, appearance: NSAppearance? = nil
+    ) -> (image: NSImage, backingScale: CGFloat) {
         let appearance = appearance ?? NSAppearance(named: .darkAqua)!
         let light = appearance.bestMatch(from: [.aqua, .darkAqua]) == .aqua
         let root = view
@@ -41,7 +43,7 @@ enum SnapshotLite {
         }
         let image = NSImage(size: size)
         image.addRepresentation(representation)
-        return image
+        return (image, window.backingScaleFactor)
     }
 
     static func pngData(_ image: NSImage) -> Data? {
@@ -50,12 +52,18 @@ enum SnapshotLite {
         return rep.representation(using: .png, properties: [:])
     }
 
-    static func baselineURL(testName: String, named: String) -> URL {
-        let testsDir = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-        return testsDir
+    static func baselineURL(testName: String, named: String, backingScale: CGFloat) -> URL {
+        let directory = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .appendingPathComponent("__Snapshots__")
             .appendingPathComponent(testName)
-            .appendingPathComponent("\(named).png")
+        // AppKit rasterizes native text and controls at the window's backing
+        // scale even when the output bitmap is 2×. Pick one reference before
+        // comparison. Views that match on both displays share the same file.
+        let standard = directory.appendingPathComponent("\(named)-1x.png")
+        if backingScale == 1, FileManager.default.fileExists(atPath: standard.path) {
+            return standard
+        }
+        return directory.appendingPathComponent("\(named).png")
     }
 
     /// Returns fraction (0...1) of pixels that differ beyond a small tolerance.
@@ -95,10 +103,11 @@ extension XCTestCase {
         line: UInt = #line
     ) {
         let testName = String(describing: type(of: self))
-        let rendered = SnapshotLite.render(view, size: size, appearance: appearance)
-        let baselineURL = SnapshotLite.baselineURL(testName: testName, named: named)
+        let (rendered, scale) = SnapshotLite.render(view, size: size, appearance: appearance)
+        let baselineURL = SnapshotLite.baselineURL(testName: testName, named: named, backingScale: scale)
 
-        let failureURL = baselineURL.deletingLastPathComponent().appendingPathComponent("\(named)-failed.png")
+        let reference = baselineURL.deletingPathExtension().lastPathComponent
+        let failureURL = baselineURL.deletingLastPathComponent().appendingPathComponent("\(reference)-failed.png")
         guard let baseline = NSImage(contentsOf: baselineURL),
               let differing = SnapshotLite.fractionOfDifferingPixels(rendered, baseline) else {
             try? SnapshotLite.pngData(rendered)?.write(to: failureURL)
@@ -111,7 +120,7 @@ extension XCTestCase {
             let data = SnapshotLite.pngData(rendered)
             try? data?.write(to: failureURL)
             XCTFail(
-                "Snapshot \"\(named)\" does not match baseline (\(String(format: "%.2f", differing * 100))% pixels differ). Rendered image saved to \(failureURL.path).",
+                "Snapshot \"\(reference)\" at \(scale)× backing scale does not match baseline (\(String(format: "%.2f", differing * 100))% pixels differ). Rendered image saved to \(failureURL.path).",
                 file: file,
                 line: line
             )

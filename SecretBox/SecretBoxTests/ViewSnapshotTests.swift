@@ -72,6 +72,37 @@ final class ViewSnapshotTests: XCTestCase {
         )
     }
 
+    func testVaultFitsNarrowMacWindow() throws {
+        let model = SecretBoxAppModel(
+            environment: ["SECRETBOX_UI_TEST": "1", "SECRETBOX_UI_TEST_AUTH": "logged_in"],
+            defaults: freshDefaults(),
+            recordStore: InMemoryRecordStore()
+        )
+        // Leave room for window edges and the Dock on a 1024-point desktop.
+        let host = NSHostingController(rootView: SearchVaultView(model: model))
+        let window = NSWindow(contentViewController: host)
+        defer { window.contentViewController = nil }
+
+        func findSplitView(in view: NSView) -> NSSplitView? {
+            if let split = view as? NSSplitView { return split }
+            for child in view.subviews {
+                if let split = findSplitView(in: child) { return split }
+            }
+            return nil
+        }
+
+        // A hosting view can accept the proposal while clipping its AppKit split view.
+        for width in [1180, 960, 1024, 1180] as [CGFloat] {
+            let available = CGSize(width: width, height: 680)
+            window.setContentSize(available)
+            window.layoutIfNeeded()
+            host.view.layoutSubtreeIfNeeded()
+            XCTAssertLessThanOrEqual(host.sizeThatFits(in: available).width, width)
+            let split = try XCTUnwrap(findSplitView(in: host.view))
+            XCTAssertEqual(split.bounds.width, width, accuracy: 1)
+        }
+    }
+
     func testSearchVaultWithSeededResultsSnapshot() async {
         let model = SecretBoxAppModel(
             environment: ["SECRETBOX_UI_TEST": "1", "SECRETBOX_UI_TEST_AUTH": "logged_in"],

@@ -60,7 +60,7 @@ Mac 调试结束后如有暂停的应用，优先在 Xcode 中停止调试。`./
 
 ### 快照与文档截图
 
-Mac 快照固定 2 倍渲染、`en_US` 区域与指定外观。[SnapshotLite](SecretBox/SecretBoxTests/SnapshotLite.swift) 要求 98% 像素一致，失败时将 `*-failed.png` 写在[已审查图片](SecretBox/SecretBoxTests/__Snapshots__/ViewSnapshotTests/)旁边。逐一核对变化。确认符合预期后只替换相应基线并重新比较。遮罩及访问控制仍需行为测试覆盖。请勿降低容差要求来接受回归。
+Mac 快照使用 2 倍位图、`en_US` 区域与指定外观。AppKit 在 1 倍显示器上绘制的文字可能略有差异。对受影响的界面，1 倍窗口使用已审查的 `-1x.png` 基线，其他界面共用一份基线。测试在比较像素前选定唯一一张参考图。[SnapshotLite](SecretBox/SecretBoxTests/SnapshotLite.swift) 要求 98% 像素一致，失败时将 `*-failed.png` 写在[已审查图片](SecretBox/SecretBoxTests/__Snapshots__/ViewSnapshotTests/)旁边。逐一核对变化。确认符合预期后只替换相应基线并重新比较。遮罩及访问控制仍需行为测试覆盖。请勿降低容差要求来接受回归。
 
 `./scripts/test-macos.sh docs` 使用虚构条目录制真实 SwiftUI 视图，写入 [docs/screenshots](docs/screenshots/)。常规测试排除该写入操作。更新控制台截图时，给下方浏览器脚本传入 `--screenshots "$(mktemp -d)"`，检查 `overview.png`，将审查后的图片复制为 `docs/screenshots/dashboard.png`。切勿使用个人密码库截图。
 

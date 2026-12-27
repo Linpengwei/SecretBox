@@ -60,7 +60,7 @@ For [local recovery](README.md#back-up-a-local-vault), test with synthetic items
 
 ### Snapshots and screenshots
 
-Mac snapshots use fixed 2× rendering, `en_US` and explicit appearance. [SnapshotLite](SecretBox/SecretBoxTests/SnapshotLite.swift) requires 98% pixel agreement and writes `*-failed.png` beside [reviewed images](SecretBox/SecretBoxTests/__Snapshots__/ViewSnapshotTests/). Compare each change visually. For an intended change, replace only that baseline and rerun comparisons. Keep masking and access assertions in behavioral tests. Do not lower tolerance to accept a regression.
+Mac snapshots use a 2× bitmap, `en_US` and an explicit appearance. AppKit can draw text differently on a 1× display. For those views, the test uses a reviewed `-1x.png` baseline on a 1× window. Other views share one image across displays. The test chooses one reference before comparing pixels. [SnapshotLite](SecretBox/SecretBoxTests/SnapshotLite.swift) requires 98% pixel agreement and writes `*-failed.png` beside [reviewed images](SecretBox/SecretBoxTests/__Snapshots__/ViewSnapshotTests/). Compare each change visually. For an intended change, replace only that baseline and rerun comparisons. Keep masking and access assertions in behavioral tests. Do not lower tolerance to accept a regression.
 
 `./scripts/test-macos.sh docs` writes the real SwiftUI views to [docs/screenshots](docs/screenshots/) with invented records. Regular tests exclude that writer. For an updated dashboard, pass `--screenshots "$(mktemp -d)"` to the browser script below, inspect `overview.png` and copy the reviewed image to `docs/screenshots/dashboard.png`. Never take documentation screenshots of a personal vault.
 
