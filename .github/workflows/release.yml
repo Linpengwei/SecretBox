@@ -6,9 +6,13 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Rehearse a version on main without creating a tag or publishing (e.g. v1.0-beta7)"
+        description: "Rehearse on main without creating a tag or publishing (e.g. v1.0-beta8)"
         required: true
         type: string
+      notarize:
+        description: "Use Developer ID and submit the app and DMG to Apple for notarization"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -37,6 +41,7 @@ jobs:
       - id: plan
         env:
           REHEARSAL_VERSION: ${{ inputs.version }}
+          NOTARIZE: ${{ inputs.notarize }}
           MACOS_TEAM_ID: ${{ vars.MACOS_TEAM_ID }}
         run: |
           if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
@@ -56,9 +61,10 @@ jobs:
       release_tag: ${{ needs.plan.outputs.tag }}
       app_version: ${{ needs.plan.outputs.version }}
 
-  disk-image:
-    name: Package and mount the Mac installer
+  sign:
+    name: Sign, notarize and assess on Apple silicon
     needs: [plan, test]
+    if: needs.plan.outputs.team != ''
     runs-on: macos-26
     timeout-minutes: 55
     environment:
@@ -82,7 +88,51 @@ jobs:
           NOTARY_KEY_BASE64: ${{ secrets.NOTARY_KEY_BASE64 }}
           NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
           NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
-        run: ./scripts/package-macos.sh "input/SecretBox-$TAG-macos-universal.zip" "$VERSION" "$GITHUB_RUN_NUMBER" output
+        run: |
+          : "${MACOS_TEAM_ID:?Missing signing team}"
+          ./scripts/package-macos.sh "input/SecretBox-$TAG-macos-universal.zip" "$VERSION" "$GITHUB_RUN_NUMBER" output
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: secretbox-signed-dmg
+          path: |
+            output/*.dmg
+            output/*.dmg.sha256
+          if-no-files-found: error
+          retention-days: 14
+
+  disk-image:
+    name: Check the installed app on a fresh Intel Mac
+    needs: [plan, test, sign]
+    # Only a manual, ad-hoc rehearsal can skip the protected signing job.
+    if: >-
+      !cancelled() && needs.plan.result == 'success' && needs.test.result == 'success' &&
+      (needs.sign.result == 'success' ||
+       (github.event_name == 'workflow_dispatch' && !inputs.notarize &&
+        needs.plan.outputs.team == '' && needs.sign.result == 'skipped'))
+    runs-on: macos-26-intel
+    timeout-minutes: 10
+    env:
+      TEAM: ${{ needs.plan.outputs.team }}
+      TAG: ${{ needs.plan.outputs.tag }}
+      VERSION: ${{ needs.plan.outputs.version }}
+      MAC: ${{ needs.plan.outputs.mac }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ env.TEAM != '' && 'secretbox-signed-dmg' || 'secretbox-macos' }}
+          path: input
+      - name: Copy out of the DMG, eject, then check the installed app
+        run: |
+          if [[ -n "$TEAM" ]]; then
+            ./scripts/verify-macos-dmg.sh "input/$MAC" "$VERSION" "$GITHUB_RUN_NUMBER" "$TEAM"
+            mkdir output
+            cp "input/$MAC" "input/$MAC.sha256" output/
+          else
+            ./scripts/package-macos.sh "input/SecretBox-$TAG-macos-universal.zip" "$VERSION" "$GITHUB_RUN_NUMBER" output
+          fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: secretbox-dmg
@@ -95,8 +145,11 @@ jobs:
   bundle:
     name: Verify installers and attest provenance
     needs: [plan, disk-image]
+    if: "!cancelled() && needs.disk-image.result == 'success'"
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    outputs:
+      dmg_sha256: ${{ steps.assemble.outputs.dmg_sha256 }}
     permissions:
       contents: read
       id-token: write
@@ -117,9 +170,14 @@ jobs:
           name: secretbox-server
           path: dist
       - name: Assemble the tested files and bilingual release notes
+        id: assemble
+        env:
+          MAC: ${{ needs.plan.outputs.mac }}
         run: |
           python3 scripts/release.py prepare "$TAG"
-          (cd dist && sha256sum -c SHA256SUMS)
+          cd dist
+          sha256sum -c SHA256SUMS
+          echo "dmg_sha256=$(sha256sum "$MAC" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
       - id: attest
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
@@ -169,3 +227,35 @@ jobs:
           TAG: ${{ needs.plan.outputs.tag }}
           MACOS_TEAM_ID: ${{ needs.plan.outputs.team }}
         run: python3 scripts/release.py publish "$TAG"
+
+  public-mac:
+    name: Assess public download on ${{ matrix.runner }}
+    needs: [plan, bundle, publish]
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-26, macos-26-intel]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Download without credentials and verify against the tested build
+        env:
+          TAG: ${{ needs.plan.outputs.tag }}
+          MAC: ${{ needs.plan.outputs.mac }}
+          SHA256: ${{ needs.bundle.outputs.dmg_sha256 }}
+          TEAM: ${{ needs.plan.outputs.team }}
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          base="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$TAG"
+          mkdir download
+          for file in "$MAC" "$MAC.sha256"; do
+            curl -q --proto '=https' --proto-redir '=https' --fail --location --silent --show-error \
+              --retry 3 --retry-all-errors --max-time 90 --output "download/$file" "$base/$file"
+          done
+          [[ $(cat "download/$MAC.sha256") == "$SHA256  $MAC" ]] ||
+            { echo "Public checksum differs from the verified build."; exit 1; }
+          ./scripts/verify-macos-dmg.sh "download/$MAC" "$VERSION" "$GITHUB_RUN_NUMBER" "$TEAM"

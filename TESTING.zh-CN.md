@@ -15,7 +15,7 @@
 | 控制台 | 用 pytest 运行 `server/tests/test_dashboard.py`，并执行 [Chrome 流程](#浏览器与客户端契约)。 |
 | MCP 权限或安装 | `(cd mcp-server && python -m pytest -q)`。搜索或工具变化加跑离线评估。 |
 | 录入或检索 | 验证相关解析器、[合成场景及质量下限](#安全覆盖)，覆盖正负例。 |
-| 打包或发布自动化 | 执行 `python3 -m pytest -q scripts/test_release.py`，构建受影响的包，修改发布逻辑时[演练发布](RELEASING.zh-CN.md#演练发布)。 |
+| 打包或发布自动化 | 执行 `python3 -m pytest -q scripts/test_release.py scripts/test_macos_signing.py`，构建受影响的包，修改发布逻辑时[演练发布](RELEASING.zh-CN.md#演练发布)。 |
 | 共享 API 或存储 | 运行两端测试及 [Swift 契约验证](#浏览器与客户端契约)。服务端安装、迁移或恢复改动还需[部署验证](#部署验证)。 |
 
 任务完成时，请求的行为应已实现，相关检查通过或已说明剩余限制，最终差异只包含预期改动。定位失败并处理回归，单独列出受阻检查。测试及报告中只用虚构数据。
@@ -124,4 +124,6 @@ zip="$out/SecretBox-v1.0-beta7-macos-universal.zip"
 (cd "$out" && shasum -a 256 -c ./*.sha256)
 ```
 
-离线测试模拟 GitHub 接口响应，覆盖重名草稿、标签移动、下载内容变化和无效来源证明。[手动演练](RELEASING.zh-CN.md#演练发布)会验证托管构建、文件传递和来源证明。最终发布与公开下载校验只在推送标签时执行。
+离线测试模拟 GitHub 和 Apple 工具，覆盖重名草稿、标签移动、来源证明无效、下载被改动，以及团队不匹配、Apple 拒签、超时、附加票据失败和 Gatekeeper 拦截。普通[演练](RELEASING.zh-CN.md#演练发布)不接触签名凭据。涉及签名链路的变更，在[配置签名](RELEASING.zh-CN.md#配置-mac-签名)后另跑真实公证演练。推送标签后才会公开发布，并在全新 Apple 芯片和 Intel 执行器上校验公开下载。
+
+检查公证版 DMG 时，将同名 `.sha256` 放在旁边，在对应提交的仓库里运行 `./scripts/verify-macos-dmg.sh "$image" "$version" "$build" "$team"`。版本为纯数字版本（例如 `1.0`），构建号和十位团队 ID 见发布说明。脚本不会打开安装的应用。首次启动请另用干净的 Mac 从浏览器下载，保留系统保护，安装后用虚构数据验证解锁与恢复。

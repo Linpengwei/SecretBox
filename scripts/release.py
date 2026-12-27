@@ -35,16 +35,24 @@ class Release:
         self.inputs = {*self.archives, *(name + ".sha256" for name in self.archives)}
         self.assets = self.inputs | {"SHA256SUMS", "provenance.json"}
 
+    def require_signing(self) -> None:
+        if not self.team:
+            raise ValueError("Publishing and notarized rehearsals require Developer ID signing. "
+                             "Configure the MACOS_TEAM_ID repository variable and macos-signing environment.")
+
     def notes(self, repo: str, sha: str) -> str:
         url = f"https://github.com/{repo}"
         download = f"{url}/releases/download/{self.tag}"
         docs = f"{url}/blob/{sha}"
         signing = (
-            "Developer ID signed and notarized by Apple · Developer ID 签名并经 Apple 公证"
+            f"**Developer ID Application · Apple notarized** · Team `{self.team}` · "
+            f"Build `{os.environ['GITHUB_RUN_NUMBER']}`\n\n"
+            "The DMG and app both have stapled tickets and passed Gatekeeper checks. "
+            "磁盘映像和应用均已附加 Apple 公证票据，并通过 Gatekeeper 检查。"
             if self.team else
-            "**Ad-hoc signature, no Apple notarization.** macOS may block this preview. "
+            "**Rehearsal only. Ad-hoc signature, no Apple notarization.** macOS may block this preview. "
             "Keep system protections on and use the source build if blocked.\n\n"
-            "**临时签名，未经 Apple 公证。** 系统可能会阻止打开，请保留系统保护并改用源码构建。"
+            "**仅供演练，临时签名，未经 Apple 公证。** 系统可能会阻止打开，请保留系统保护并改用源码构建。"
         )
         return f"""## Downloads · 下载安装
 
@@ -123,6 +131,7 @@ def publish(release: Release, folder: Path, repo: str, sha: str) -> None:
     tag = release.tag
     if os.environ["GITHUB_EVENT_NAME"] != "push" or os.environ["GITHUB_REF"] != f"refs/tags/{tag}":
         raise ValueError("Publishing requires the matching tag push.")
+    release.require_signing()
     check_files(folder, release.assets | {"RELEASE.md"})
     if (folder / "SHA256SUMS").read_bytes() != checksums(release, folder):
         raise ValueError("Checksum manifest mismatch.")
@@ -174,8 +183,15 @@ def main() -> None:
     parser.add_argument("--dir", type=Path, default=Path("dist"))
     args = parser.parse_args()
     try:
-        release = Release(args.tag, os.environ.get("MACOS_TEAM_ID", ""))
+        team = os.environ.get("MACOS_TEAM_ID", "")
+        event = os.environ.get("GITHUB_EVENT_NAME")
+        notarize = os.environ.get("NOTARIZE", "").lower() == "true"
+        if args.command == "plan" and event == "workflow_dispatch" and not notarize:
+            team = ""  # Ordinary rehearsals never request the signing environment.
+        release = Release(args.tag, team)
         if args.command == "plan":
+            if event == "push" or notarize:
+                release.require_signing()
             print(f"tag={release.tag}\nversion={release.version}\nteam={release.team}")
             print(f"mac={release.mac}\nserver={release.server}")
             return

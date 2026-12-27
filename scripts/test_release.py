@@ -15,7 +15,7 @@ import pytest
 from scripts import release
 
 ROOT = Path(__file__).resolve().parents[1]
-PREVIEW = "v1.0-beta7"
+PREVIEW = "v1.0-beta8"
 TEAM = "ABCD123456"
 REPO = "example/SecretBox"
 SHA = "1" * 40
@@ -43,6 +43,38 @@ def test_stable_requires_signing_and_invalid_signing_cannot_downgrade():
         release.Release("v1.0.0", "")
     with pytest.raises(ValueError, match="MACOS_TEAM_ID"):
         release.Release(PREVIEW, "broken")
+
+
+@pytest.mark.parametrize(("event", "notarize", "team", "expected"), [
+    ("workflow_dispatch", "false", TEAM, ""),
+    ("workflow_dispatch", "false", "", ""),
+    ("workflow_dispatch", "true", TEAM, TEAM),
+    ("workflow_dispatch", "true", "", None),
+    ("push", "", "", None),
+    ("push", "", TEAM, TEAM),
+])
+def test_release_plan_never_downgrades_a_requested_signature(event, notarize, team, expected):
+    result = subprocess.run(
+        [sys.executable, ROOT / "scripts/release.py", "plan", PREVIEW],
+        env={"PATH": os.environ["PATH"], "GITHUB_EVENT_NAME": event, "MACOS_TEAM_ID": team, "NOTARIZE": notarize},
+        text=True, capture_output=True, timeout=10,
+    )
+    if expected is None:
+        assert result.returncode and "MACOS_TEAM_ID" in result.stderr and not result.stdout
+    else:
+        assert result.returncode == 0 and f"team={expected}" in result.stdout.splitlines()
+
+
+def test_ad_hoc_preview_must_not_reach_a_public_draft(tmp_path, monkeypatch):
+    plan = release.Release(PREVIEW, "")
+    monkeypatch.setenv("GITHUB_RUN_ID", "123")
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "push")
+    monkeypatch.setenv("GITHUB_REF", f"refs/tags/{PREVIEW}")
+    monkeypatch.setattr(release, "gh", lambda *args: pytest.fail("unexpected GitHub operation"))
+    notes = plan.notes(REPO, SHA)
+    assert "no Apple notarization" in notes and "仅供演练" in notes
+    with pytest.raises(ValueError, match="Developer ID"):
+        release.publish(plan, tmp_path, REPO, SHA)
 
 
 def test_server_kit_reproduces_and_contains_only_regular_public_inputs(tmp_path):
@@ -114,14 +146,16 @@ def test_assembly_checks_exact_filenames_and_contents(tmp_path, issue):
 def test_release_sequence_never_replaces_a_release_or_publishes_a_bad_draft(
     tmp_path, monkeypatch, issue,
 ):
-    plan = release.Release("v1.0.0", TEAM) if issue == "successful-stable" else release.Release(PREVIEW, "")
+    plan = release.Release("v1.0.0" if issue == "successful-stable" else PREVIEW, TEAM)
     monkeypatch.setenv("GITHUB_RUN_ID", "123")
+    monkeypatch.setenv("GITHUB_RUN_NUMBER", "8")
     monkeypatch.setenv("GITHUB_EVENT_NAME", "workflow_dispatch" if issue == "manual" else "push")
     monkeypatch.setenv("GITHUB_REF", f"refs/tags/{plan.tag}")
     inputs(plan, tmp_path)
     release.prepare(plan, tmp_path, REPO, SHA)
     notes = (tmp_path / "RELEASE.md").read_text()
-    assert ("no Apple notarization" in notes) == plan.preview
+    assert "Apple notarized" in notes and "已附加 Apple 公证票据" in notes
+    assert "no Apple notarization" not in notes and TEAM in notes and "Build `8`" in notes
     assert all(f"/download/{plan.tag}/{name}" in notes for name in plan.inputs)
     (tmp_path / "provenance.json").write_text("{}")
     if issue == "manifest":

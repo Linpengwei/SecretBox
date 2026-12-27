@@ -26,7 +26,7 @@ gh attestation verify "$file" --bundle provenance.json \
   --source-ref "refs/tags/$tag"
 ```
 
-- **Mac** requires macOS 26+. Open the verified DMG, drag SecretBox into Applications, eject the image and open the installed app. Both Apple silicon and Intel code are included. GitHub provenance and Apple notarization are separate checks. Some previews use an ad-hoc signature. If macOS blocks a build, keep [system protections](https://support.apple.com/en-us/102445) enabled and [build from reviewed source](README.md#build-from-source).
+- **Mac** requires macOS 26+. Open the verified DMG, drag SecretBox into Applications, eject the image and open the installed app. Both Apple silicon and Intel code are included. GitHub provenance and Apple notarization are separate checks. `v1.0-beta7` has an ad-hoc signature and no Apple notarization. Look for **Developer ID Application · Apple notarized** on newer downloads. If macOS blocks a build, keep [system protections](https://support.apple.com/en-us/102445) enabled and [build from reviewed source](README.md#build-from-source).
 - **Server** requires Bash, Docker Engine 28+ and Compose 2.20+. [Unpack and start the kit](DEPLOYMENT.md#verify-a-server-bundle). Docker downloads the pinned image and dependencies on first use. The default address is local to this machine.
 - **Upgrading** starts with a [verified local backup](README.md#back-up-a-local-vault) or [server restore drill](DEPLOYMENT.md#back-up-and-test-a-restore). Keep the previous app, installer and backups. [Upgrade notes](BETA_NOTES.md) cover older builds. Never try a downgrade against the only copy of a vault.
 
@@ -57,43 +57,66 @@ Alternatively, run this in a fresh directory with an authenticated GitHub CLI. I
 
 ## Rehearse a release
 
-Maintainers can run [Release](https://github.com/Linpengwei/SecretBox/actions/workflows/release.yml) on `main` with a proposed tag. The example version is illustrative. A rehearsal creates build artifacts and [signed GitHub provenance](https://docs.github.com/en/actions/how-tos/secure-your-work/use-artifact-attestations/use-artifact-attestations) without creating a Git tag or a GitHub Release.
+On [Release](https://github.com/Linpengwei/SecretBox/actions/workflows/release.yml), select `main` and a proposed version. Ordinary rehearsals accept Beta and RC versions and keep the ad-hoc signature. They never enter the signing environment or contact the notary service, even when credentials are configured. This command creates artifacts and [signed GitHub provenance](https://docs.github.com/en/actions/how-tos/secure-your-work/use-artifact-attestations/use-artifact-attestations) without creating a tag or publishing.
 
 ```sh
-gh workflow run release.yml --ref main -f version=v1.0-beta7
+gh workflow run release.yml --ref main -f version=v1.0-beta8
 ```
 
-1. Find the run for the expected commit. The [release workflow](.github/workflows/release.yml) calls [CI](.github/workflows/ci.yml) for the Python matrix, dashboard, full Mac suite, MCP and Swift contract. CI builds the server kit twice, checks byte equality, installs from the archive and exercises backup and restore. Mac packaging verifies both executable slices, the version and build number, signatures, runtime and resources again on a read-only mount.
-2. Download the combined `secretbox-<tag>` artifact within 14 days. In its extracted directory run `shasum -a 256 -c SHA256SUMS` or `sha256sum -c SHA256SUMS`. For this rehearsal only, use `refs/heads/main` as the provenance source ref and pin the run's commit. The links in `RELEASE.md` preview the future release.
-3. Exercise a fresh installation with invented data. Review the release notes and open issues. A hosted build checks both architectures but runs the Mac tests on the runner's CPU. Record physical-device recovery, Intel execution and other untested cases separately. An automated pass cannot establish that a vault is safe for production.
-
-Regular CI also retains a universal development ZIP (`secretbox-macos`) and a Compose archive (`secretbox-server`) for 14 days. The ZIP is ad-hoc signed even when the release DMG is notarized. CI artifacts require GitHub access.
+1. Check the commit and [release workflow](.github/workflows/release.yml) results. [CI](.github/workflows/ci.yml) runs the Python matrix, dashboard tests, full Mac suite, MCP tests and Swift contract. It builds the server kit twice, compares bytes and tests installation, backup and restore. An Intel runner copies the app from a read-only DMG, ejects it and checks both architectures, versions, signatures, hardened runtime and resources.
+2. Download `secretbox-<tag>` within 14 days. Run `shasum -a 256 -c SHA256SUMS` in the extracted folder. Verify rehearsal provenance against `refs/heads/main` and the run's commit. Links in `RELEASE.md` preview the eventual release. The development ZIP always uses an ad-hoc signature.
+3. Exercise installation and recovery using synthetic data. Record hardware, OS and untested cases. Automated installation checks leave the app unopened.
 
 ## Configure Mac signing
 
-For Developer ID releases, protect the `macos-signing` GitHub environment, restrict eligible refs to reviewed version tags and `main` for rehearsals, and limit who can create or move release tags. Use the repository variable `MACOS_TEAM_ID` for the ten-character Apple team ID. Set the following **environment secrets** through the GitHub UI. Keep credentials out of repository files, chat and build logs.
+**Protect the environment before adding credentials.** A repository administrator should [configure](https://docs.github.com/en/actions/how-tos/deploy/configure-and-manage-deployments/manage-environments) `macos-signing` under **Settings → Environments**. Under **Selected branches and tags**, allow the branch `main` and the tag pattern `v*` separately. Restrict writes to main and creation or movement of version tags. Teams can add required reviewers to check the revision and workflow before signing. Keep secrets in that environment only, outside chat, issues, logs and the checkout.
 
-| Secret | Value |
-| --- | --- |
-| `MACOS_CERTIFICATE_BASE64` | Base64 of a password-protected Developer ID Application certificate and private key exported as PKCS#12 |
-| `MACOS_CERTIFICATE_PASSWORD` | Password for that export |
-| `NOTARY_KEY_BASE64` | Base64 of an App Store Connect team API key in .p8 format |
-| `NOTARY_KEY_ID`, `NOTARY_ISSUER_ID` | Key ID and issuer UUID for that key |
+| Location | Name | What to prepare |
+| --- | --- | --- |
+| Repository Actions variable | `MACOS_TEAM_ID` | Ten-character Apple Developer Team ID. The plan job reads this before entering the signing environment. |
+| Environment secret | `MACOS_CERTIFICATE_BASE64` | The Apple Developer Program Account Holder requests a [Developer ID Application](https://developer.apple.com/help/account/certificates/create-developer-id-certificates/) certificate. On the Mac that created the private key, export the certificate and matching key together as an encrypted `.p12` from Keychain Access. Upload its Base64 contents. A lone `.cer`, Apple Development or Developer ID Installer cannot sign this app for distribution. |
+| Environment secret | `MACOS_CERTIFICATE_PASSWORD` | The `.p12` export password. No Apple Account password is needed. |
+| Environment secret | `NOTARY_KEY_BASE64` | An admin for the same team creates an [App Store Connect team key](https://developer.apple.com/documentation/appstoreconnectapi/creating-api-keys-for-app-store-connect-api) in **Users and Access → Integrations → App Store Connect API**. Grant the least access needed. Upload the Base64 contents of the `.p8` file, which can be downloaded only once. |
+| Environment secrets | `NOTARY_KEY_ID`, `NOTARY_ISSUER_ID` | Key ID and issuer UUID associated with that team key. |
 
-The [packager](scripts/package-macos.sh) imports the identity into a temporary keychain on a fresh Mac runner. It signs, [notarizes](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution) and staples the app and DMG, then checks both tickets and Gatekeeper. Configured rehearsals submit to Apple too. A signing or notarization error fails the run. Without credentials only beta and release candidate builds may use the ad-hoc path.
+Set the repository variable under **Settings → Secrets and variables → Actions → Variables**. Use the environment UI for the other five values, or stream the files to [GitHub CLI](https://cli.github.com/manual/gh_secret_set) and enter the remaining values at the prompts. This updates any existing environment secrets with the same names.
+
+```sh
+# Use an interactive terminal on a trusted Mac. Replace the paths and confirm the target repository.
+repo=Linpengwei/SecretBox
+p12="$HOME/secure/developer-id.p12"
+p8="$HOME/secure/AuthKey.p8"
+(
+  set -euo pipefail
+  test -s "$p12" && test -s "$p8" || exit 1
+  base64 -i "$p12" | gh secret set MACOS_CERTIFICATE_BASE64 -R "$repo" --env macos-signing
+  base64 -i "$p8" | gh secret set NOTARY_KEY_BASE64 -R "$repo" --env macos-signing
+  for key in MACOS_CERTIFICATE_PASSWORD NOTARY_KEY_ID NOTARY_ISSUER_ID; do
+    gh secret set "$key" -R "$repo" --env macos-signing
+  done
+)
+```
+
+### Check signing and notarization
+
+1. Run `gh workflow run macos-signing.yml --ref main` and check the [credential test](https://github.com/Linpengwei/SecretBox/actions/workflows/macos-signing.yml). It imports a valid identity for the expected team in a temporary keychain, signs a disposable program with a secure timestamp and authenticates to Apple. It submits no app and prints no submission history.
+2. Once that passes, run `gh workflow run release.yml --ref main -f version=v1.0-beta8 -f notarize=true`. This makes real [Apple notarization submissions](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution) without publishing. The [packager](scripts/package-macos.sh) signs the app, submits it and staples its ticket before creating, signing and notarizing the DMG. The signing runner and a separate Intel runner [verify](scripts/verify-macos-dmg.sh) both tickets, team, secure timestamps and Gatekeeper assessments on the installed copy.
+3. For identity errors check certificate type, expiry, matching private key and team. For authentication failures check the team key, permissions, Key ID and Issuer ID. On rejection, use the submission UUID in the job output with `xcrun notarytool log` in an authenticated environment. Apple may keep processing after a timeout. Check `xcrun notarytool info` for that submission before retrying. Keep raw logs private. Stop distribution if ticket validation or system policy checks fail.
 
 ## Publish a version
 
-Only pushing a new version tag on a commit from `main` publishes a release. Use `vMAJOR.MINOR` or `vMAJOR.MINOR.PATCH`. Beta and RC suffixes such as `-beta7` and `-rc.1` produce prereleases that preserve **Latest**. Stable tags require signing. Before tagging, verify the exact commit, update the [upgrade notes](BETA_NOTES.md) and check the corresponding CI results.
+Only pushing a new version tag on a commit from `main` publishes a release. Use `vMAJOR.MINOR` or `vMAJOR.MINOR.PATCH`. Beta and RC suffixes such as `-beta7` and `-rc.1` produce prereleases that preserve **Latest**. Every new public build, including prereleases, requires Developer ID signing and notarization. Leave the published `v1.0-beta7` intact. Before tagging, verify the exact commit, update the [upgrade notes](BETA_NOTES.md) and check the corresponding CI results.
 
 ```sh
 # This publishes. Replace both values with the reviewed revision and unused version.
-tag=v1.0-beta7
+tag=v1.0-beta8
 commit=REVIEWED_FULL_COMMIT_SHA
 git tag -a "$tag" "$commit" -m "SecretBox $tag" &&
 git push origin "refs/tags/$tag"
 ```
 
-The tag run builds again for that revision. Only the final job receives `contents: write`. It verifies the signed manifest, checks that the tag still resolves to the build and creates a draft. It compares all six uploaded assets against GitHub's digests before publishing, then downloads them to verify the public files. The archives, two individual checksums, `SHA256SUMS` and `provenance.json` form one set.
+The tag run builds again for that revision. Only the publication job receives `contents: write`. It verifies the signed manifest, checks that the tag still resolves to the build and creates a draft. It compares all six uploaded assets against GitHub's digests before publishing, then downloads them to verify the public files. The archives, two individual checksums, `SHA256SUMS` and `provenance.json` form one set.
+
+After publication, fresh Apple silicon and Intel runners independently download the public DMG and checksum without authentication, compare them with the pre-publication SHA-256 and repeat installation and Gatekeeper checks. Test first launch separately on a clean Mac with a browser download, system protections enabled and a synthetic vault.
 
 If a job fails before a draft exists, correct the cause and rerun the failed job when the source is unchanged. An existing draft or release stops publication. Inspect any incomplete draft in GitHub. A failure during the final download check can occur **after** publication. Verify the public files immediately and flag a bad release. Ship corrections with a new version. Never move a published tag or replace an existing asset.

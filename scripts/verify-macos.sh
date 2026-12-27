@@ -29,13 +29,14 @@ else
   [[ "$archs" == "$expected" ]] || fail "expected $expected"
 fi
 for cpu in $archs; do
-  signature=$(codesign --display --architecture "$cpu" --verbose=2 "$app" 2>&1)
+  signature=$(codesign --display --architecture "$cpu" --verbose=4 "$app" 2>&1)
   entitlements=$(codesign --display --architecture "$cpu" --entitlements - --xml "$app")
   [[ "$signature" == *'runtime)'* && "$entitlements" != *'com.apple.security.get-task-allow'* ]] ||
     fail "$cpu requires the hardened runtime and must exclude debugger access"
   if [[ -n "$team" ]]; then
-    [[ "$signature" == *'Authority=Developer ID Application:'* && "$signature" == *"TeamIdentifier=$team"* ]] ||
-      fail "unexpected Developer ID for $cpu"
+    [[ "$signature" == *'Authority=Developer ID Application:'* && "$signature" == *'Timestamp='* ]] ||
+      fail "expected a timestamped Developer ID Application signature on $cpu"
+    grep -Fxq "TeamIdentifier=$team" <<< "$signature" || fail "unexpected signing team on $cpu"
   else
     [[ "$signature" == *'Signature=adhoc'* ]] || fail "expected a local ad-hoc signature"
   fi

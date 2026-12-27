@@ -21,7 +21,7 @@ Apple 客户端可独立离线使用，无需服务端、模型密钥或 AI 客�
 
 **发布页还没有所需版本时**，登录 GitHub，打开 [Release 工作流](https://github.com/Linpengwei/SecretBox/actions/workflows/release.yml)，选择 `main` 上一次成功的手动运行。在 **Artifacts** 下载 `secretbox-v…` 并解压。[演练合集](RELEASING.zh-CN.md#下载演练包)包含两端安装包和签名来源证明，可下载 14 天。
 
-请先看发布说明中的签名状态。使用临时签名的预发行版没有经过 Apple 公证。如果 macOS 阻止打开，请保留系统保护，改用已审查的源码构建。GitHub 自动生成的 **Source code** 压缩包供开发者使用。
+下载 Mac 版时，请在发布说明中查找 **Developer ID Application · Apple notarized**。[v1.0-beta7](https://github.com/Linpengwei/SecretBox/releases/tag/v1.0-beta7) 预发行版的应用仅有临时签名，未经 Apple 公证。即使校验和一致，Gatekeeper 也可能阻止打开。遇到拦截时请保留系统保护，改用[已审查的源码构建](#从源码构建)。GitHub 自动生成的 **Source code** 压缩包供开发者使用。
 
 ### 从源码构建
 

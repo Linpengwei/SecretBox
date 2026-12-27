@@ -15,7 +15,7 @@ Start at the affected behavior. Expand coverage when several clients share a for
 | Dashboard | Run `server/tests/test_dashboard.py` with pytest and the [Chrome flow](#browser-and-client-contracts). |
 | MCP permissions or setup | `(cd mcp-server && python -m pytest -q)`. Use the offline evaluation for search or tool changes. |
 | Capture or search | Exercise affected parsers, [synthetic scenarios and quality floors](#security-coverage). Check both positive and negative cases. |
-| Packaging or release automation | Run `python3 -m pytest -q scripts/test_release.py`. Build the affected package and [rehearse the workflow](RELEASING.md#rehearse-a-release) when changing publication. |
+| Packaging or release automation | Run `python3 -m pytest -q scripts/test_release.py scripts/test_macos_signing.py`. Build the affected package and [rehearse the workflow](RELEASING.md#rehearse-a-release) when changing publication. |
 | Shared API or storage | Run both sides and the [Swift contract](#browser-and-client-contracts). For server installation, migration or recovery work, also exercise [deployment](#deployment). |
 
 A task is complete when its requested behavior works, the relevant checks pass or remaining limitations are stated, and the final diff contains only intended changes. Diagnose failures and address regressions. Report any blocked checks separately. Keep real data out of all test runs and reports.
@@ -124,4 +124,6 @@ zip="$out/SecretBox-v1.0-beta7-macos-universal.zip"
 (cd "$out" && shasum -a 256 -c ./*.sha256)
 ```
 
-The offline tests simulate GitHub API responses for duplicate drafts, moving tags, changed downloads and invalid attestations. A [manual rehearsal](RELEASING.md#rehearse-a-release) checks hosted builds, transfer and attestation. The final publish and public download checks run only for tag pushes.
+Offline tests simulate the GitHub and Apple tools. They cover duplicate drafts, moving tags, invalid attestations, changed downloads, a wrong team, rejection, timeout, failed stapling and Gatekeeper denial. A normal [rehearsal](RELEASING.md#rehearse-a-release) uses no signing credentials. For signing changes, run a real notarized rehearsal once [signing is configured](RELEASING.md#configure-mac-signing). Only a tag push publishes and checks the public download on fresh Apple silicon and Intel runners.
+
+To check a notarized DMG with its matching `.sha256` alongside, run `./scripts/verify-macos-dmg.sh "$image" "$version" "$build" "$team"` from a checkout of that revision. Use the numeric version (e.g. `1.0`) and the build number and ten-character team ID from the release notes. The script leaves the installed app unopened. Test first launch separately on a clean Mac using a browser download with system protections enabled. Use synthetic data for unlock and recovery.

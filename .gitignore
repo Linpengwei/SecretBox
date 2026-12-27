@@ -20,6 +20,11 @@ __pycache__/
 *.token
 *.keys.json
 **/keys/instance.json
+# Apple signing credentials and temporary keychains
+*.p12
+*.pfx
+*.p8
+*.keychain-db
 .secretbox/
 backups/
 

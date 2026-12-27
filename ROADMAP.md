@@ -74,7 +74,9 @@ The [200 server scenarios](testsets/persona200/report.md) now pass first-paste c
 - [x] Build a verified local Mac ZIP and a minimal server archive from source. Verify archive checksums and test installation from extracted files in CI.
 - [x] [Build both installers and publish from a version tag](RELEASING.md). Check both Mac architectures, mount the DMG, verify the tested server archive, sign build provenance and compare draft assets and published downloads. Rehearse on main without publishing.
 - [x] Document the [upgrade boundary](BETA_NOTES.md), [server rollback](DEPLOYMENT.md#upgrade-and-roll-back) and [file verification](RELEASING.md#verify-a-download). Keep a public preview separate from Latest.
-- [ ] Configure Developer ID and verify a signed, notarized download on clean Apple silicon and Intel Macs. Validate migration and recovery with the published builds. Confirm a working private security contact.
+- [x] Separate ad-hoc rehearsals from public builds. Add a [Developer ID credential check](RELEASING.md#configure-mac-signing), Apple notarization, stapled tickets and Gatekeeper checks on a copied app.
+- [ ] Protect the signing environment, configure Apple credentials and complete a notarized rehearsal. Verify the first signed public download and first launch on clean Apple silicon and Intel Macs.
+- [ ] Validate migration and recovery with published builds. Confirm a working private security contact.
 - [ ] Test iPhone delivery with TestFlight and verify hardware authentication and camera permissions.
 - [ ] Add import previews for common password managers, duplicate handling, item history and AutoFill. Schedule sharing UI after server authorization is proven.
 

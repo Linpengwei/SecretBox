@@ -21,7 +21,7 @@ The Apple app works offline without a server, provider key or AI client. For dow
 
 **Trying a build before publication?** Sign in to GitHub, open the [Release workflow](https://github.com/Linpengwei/SecretBox/actions/workflows/release.yml) and choose a successful manual run on `main`. Under **Artifacts**, download `secretbox-v…` and unzip it. The [rehearsal kit](RELEASING.md#try-a-rehearsal-build) includes both installers and their signed provenance for 14 days.
 
-Check the signing status in the release notes. An ad-hoc preview has no Apple notarization. If macOS blocks it, keep system protections on and build from reviewed source. The generated **Source code** archives are for contributors.
+For a Mac download, look for **Developer ID Application · Apple notarized** in the release notes. The [v1.0-beta7](https://github.com/Linpengwei/SecretBox/releases/tag/v1.0-beta7) preview has an ad-hoc app signature and no Apple notarization. Gatekeeper may block it even when the checksum matches. Keep system protections on and [build from reviewed source](#build-from-source) if blocked. The generated **Source code** archives are for contributors.
 
 ### Build from source
 
