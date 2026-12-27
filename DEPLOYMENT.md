@@ -28,15 +28,20 @@ On an iPhone, localhost is the phone itself. Remote clients require a trusted HT
 
 ### Verify a server bundle
 
-When a [release](https://github.com/Linpengwei/SecretBox/releases) provides a server archive, download its matching `.sha256` file from a trusted release. Older client-only releases lack the kit. For a local build from the full checkout, run `python3 scripts/package-server.py --version dev` and enter `artifacts/`. Substitute the actual version for `dev`.
+In [GitHub Releases](https://github.com/Linpengwei/SecretBox/releases), choose **Assets** and download `secretbox-server-<tag>.tar.gz` and its `.sha256` into a new directory. Use the exact tag, including `v`. The older `v1.0-beta6` only includes a Mac client. For local packaging run `python3 scripts/package-server.py --version dev` in a checkout and use `tag=dev` in `artifacts/`.
+
+From the download directory, replace the example tag with the version you chose. On macOS, replace `sha256sum` with `shasum -a 256`. Stop on a mismatch. A checksum detects corruption. [Verify build provenance](https://github.com/Linpengwei/SecretBox/blob/main/RELEASING.md#verify-a-download) to check the source and workflow.
 
 ```sh
-shasum -a 256 -c secretbox-server-dev.tar.gz.sha256
-tar -xzf secretbox-server-dev.tar.gz
-cd secretbox-server-dev
+tag=v1.0-beta7
+kit="secretbox-server-$tag"
+sha256sum -c "$kit.tar.gz.sha256" &&
+tar -xzf "$kit.tar.gz" &&
+cd "$kit" &&
+./scripts/secretbox doctor
 ```
 
-On Linux, `sha256sum -c` works too. Stop on a mismatch. A checksum detects corruption. Verify the release source separately. The archive contains build inputs, so Docker still needs network access for its first build.
+For a new installation continue with `./scripts/secretbox up`. The kit includes the CLI, both deployment guides, Compose configuration, public server sources and locked build inputs. Docker needs network access for the first build. Keep this folder for future management. For an existing installation, [follow the upgrade procedure](#upgrade-and-roll-back).
 
 ## Operate and recover
 

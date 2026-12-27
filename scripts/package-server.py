@@ -8,6 +8,7 @@ import hashlib
 import io
 import re
 import tarfile
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -30,10 +31,10 @@ def build(version: str, directory: Path) -> Path:
     archive = directory / f"{prefix}.tar.gz"
     checksum = archive.with_suffix(".gz.sha256")
     directory.mkdir(parents=True, exist_ok=True)
-    if archive.exists() or checksum.exists():
+    if any(p.exists() or p.is_symlink() for p in (archive, checksum)):
         raise FileExistsError("Choose a fresh output directory or version.")
     output = io.BytesIO()
-    with gzip.GzipFile(fileobj=output, mode="wb", mtime=0) as compressed:
+    with gzip.GzipFile(fileobj=output, mode="wb", mtime=0, compresslevel=9) as compressed:
         with tarfile.open(fileobj=compressed, mode="w", format=tarfile.USTAR_FORMAT) as bundle:
             for name in sorted(FILES):
                 path = ROOT / name
@@ -45,10 +46,14 @@ def build(version: str, directory: Path) -> Path:
                 metadata.size = len(data)
                 bundle.addfile(metadata, io.BytesIO(data))
     data = output.getvalue()
-    with archive.open("xb") as stream:
-        stream.write(data)
-    with checksum.open("x", encoding="ascii") as stream:
-        stream.write(f"{hashlib.sha256(data).hexdigest()}  {archive.name}\n")
+    # A reader should never see a partial archive, even when packaging is interrupted.
+    with tempfile.TemporaryDirectory(dir=directory) as work:
+        payload = Path(work) / archive.name
+        sidecar = Path(work) / checksum.name
+        payload.write_bytes(data)
+        sidecar.write_bytes(f"{hashlib.sha256(data).hexdigest()}  {archive.name}\n".encode("ascii"))
+        archive.hardlink_to(payload)
+        checksum.hardlink_to(sidecar)
     return archive
 
 

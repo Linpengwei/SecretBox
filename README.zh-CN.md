@@ -4,15 +4,24 @@
 
 **面向开发者和运维人员的 Mac 与 iPhone 本地密码管理器。** 粘贴连接串即可整理成可搜索的条目，也可以生成密码、复制动态验证码。当可信的 AI 助手需要识别服务时，可以分享条目引用。
 
-[快速开始](#快速开始) · [私有部署](DEPLOYMENT.zh-CN.md) · [接入智能体](mcp-server/README.zh-CN.md) · [安全说明](SECURITY.zh-CN.md) · [路线图](ROADMAP.zh-CN.md) · [参与贡献](CONTRIBUTING.zh-CN.md)
+[下载](https://github.com/Linpengwei/SecretBox/releases) · [快速开始](#快速开始) · [私有部署](DEPLOYMENT.zh-CN.md) · [接入智能体](mcp-server/README.zh-CN.md) · [安全说明](SECURITY.zh-CN.md) · [路线图](ROADMAP.zh-CN.md) · [参与贡献](CONTRIBUTING.zh-CN.md)
 
-> **源码测试版。** 本文描述当前源码。[旧版 macOS 构建](BETA_NOTES.zh-CN.md)的登录方式和服务端协议可能不同。项目尚未发布独立安全审计报告。首次体验请用虚构凭据。
+> **测试版。** 替换已有安装前请先阅读[升级说明](BETA_NOTES.zh-CN.md)。旧版的登录方式和服务端协议可能不同。项目尚未发布独立安全审计报告。首次体验请用虚构凭据。
 
 ![Mac 密码库展示服务列表及选中的对象存储凭据，密码默认隐藏](docs/screenshots/vault-main.png)
 
 ## 快速开始
 
-Apple 客户端可独立离线使用，无需服务端、模型密钥或 AI 客户端。以下命令在仓库根目录执行。
+Apple 客户端可独立离线使用，无需服务端、模型密钥或 AI 客户端。打开 [GitHub Releases](https://github.com/Linpengwei/SecretBox/releases)，选择 **Assets** 中包含下列文件的版本。建议客户端与服务端使用同一版本。旧版 `v1.0-beta6` 磁盘映像使用早期服务端协议，缺少新版安装包。
+
+| 安装目标 | 下载文件及其同名 `.sha256` | 安装方式 |
+| --- | --- | --- |
+| Mac，Apple 芯片或 Intel，macOS 26 及以上 | `SecretBox-<标签>-macos-universal.dmg` | [校验文件](RELEASING.zh-CN.md#校验下载文件)，打开 DMG，将 SecretBox 拖进“应用程序”。推出磁盘映像，再打开应用。 |
+| 私有服务端，按需安装 | `secretbox-server-<标签>.tar.gz` | [校验并解压安装包](DEPLOYMENT.zh-CN.md#校验服务端安装包)，在解压目录运行 `./scripts/secretbox up`。 |
+
+请先看发布说明中的签名状态。使用临时签名的预发行版没有经过 Apple 公证。如果 macOS 阻止打开，请保留系统保护，改用已审查的源码构建。GitHub 自动生成的 **Source code** 压缩包供开发者使用。
+
+### 从源码构建
 
 尚未获取源码时，先在 [GitHub](https://github.com/Linpengwei/SecretBox) 核对项目，再克隆到本机。
 
@@ -26,9 +35,7 @@ cd SecretBox
 | macOS | macOS 26 及以上，完成初始化的 Xcode 26.3 及以上 | 执行 `./scripts/build-macos.sh`，打开脚本输出路径中的应用。 |
 | iPhone | iOS 26.2 及以上，Mac 上安装 Xcode 26.3 及以上 | 打开 [SecretBox.xcodeproj](SecretBox/SecretBox.xcodeproj)，选择 **SecretBox** 方案和 iPhone 模拟器，点击运行。真机需要配置签名团队。 |
 
-Mac 构建脚本只编译本机架构，保留已安装的应用。脚本会验证本地临时签名，确认已启用强化运行时并排除允许调试器附加的权限。此构建尚未经过 Developer ID 签名与公证。请保留系统安全保护。正式签名版本的计划见[发布路线图](ROADMAP.zh-CN.md#阶段-6)。
-
-如需保留本地安装包，运行 `./scripts/build-macos.sh --archive artifacts/SecretBox-macos-dev.zip`。脚本会解压复核签名，并生成对应的 `.sha256` 文件。每次打包请使用新的文件名。
+Mac 脚本默认编译本机架构，校验临时签名和强化运行时，保留已安装的应用。本地构建不进行公证。需要双架构 ZIP 和校验文件时，运行 `./scripts/build-macos.sh --universal --archive artifacts/SecretBox-macos-dev.zip`。每次打包请使用新文件名。
 
 ### 保存第一条记录
 
@@ -87,7 +94,7 @@ Mac 菜单栏的钥匙图标可打开本地密码库。**Capture** 中按 ⌘↩
 
 ### 启动私有服务端
 
-**全新安装**需要 Bash、本机 Docker Engine 28 及以上和 Compose 2.20 及以上。已有部署请先查看[旧版迁移说明](DEPLOYMENT.zh-CN.md#迁移旧版服务)。
+**全新安装**需要 Bash、本机 Docker Engine 28 及以上和 Compose 2.20 及以上。在[解压后的服务端安装目录](DEPLOYMENT.zh-CN.md#校验服务端安装包)或仓库根目录运行以下命令。已有部署请先查看[旧版迁移说明](DEPLOYMENT.zh-CN.md#迁移旧版服务)。
 
 ```sh
 ./scripts/secretbox doctor
@@ -104,7 +111,7 @@ Mac 菜单栏的钥匙图标可打开本地密码库。**Capture** 中按 ⌘↩
 
 ## 项目资料
 
-- [路线图与验收标准](ROADMAP.zh-CN.md) · [测试版历史](BETA_NOTES.zh-CN.md) · [安全与报告渠道](SECURITY.zh-CN.md)
+- [下载校验与发布](RELEASING.zh-CN.md) · [路线图与验收标准](ROADMAP.zh-CN.md) · [测试版历史](BETA_NOTES.zh-CN.md) · [安全与报告渠道](SECURITY.zh-CN.md)
 - [参与贡献](CONTRIBUTING.zh-CN.md) · [社区行为准则](CODE_OF_CONDUCT.zh-CN.md) · [按改动选择测试](TESTING.zh-CN.md) · [仓库协作规则](AGENTS.zh-CN.md)
 - [Apple 客户端](SecretBox/SecretBox) · [FastAPI 服务](server/) · [MCP 适配器](mcp-server/) · [合成样本](testsets/) · [已冻结的 MAUI 实验](MAUI/README.md)
 

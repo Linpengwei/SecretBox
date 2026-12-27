@@ -15,6 +15,7 @@
 | 控制台 | 用 pytest 运行 `server/tests/test_dashboard.py`，并执行 [Chrome 流程](#浏览器与客户端契约)。 |
 | MCP 权限或安装 | `(cd mcp-server && python -m pytest -q)`。搜索或工具变化加跑离线评估。 |
 | 录入或检索 | 验证相关解析器、[合成场景及质量下限](#安全覆盖)，覆盖正负例。 |
+| 打包或发布自动化 | 执行 `python3 -m pytest -q scripts/test_release.py`，构建受影响的包，修改发布逻辑时[演练发布](RELEASING.zh-CN.md#演练发布)。 |
 | 共享 API 或存储 | 运行两端测试及 [Swift 契约验证](#浏览器与客户端契约)。服务端安装、迁移或恢复改动还需[部署验证](#部署验证)。 |
 
 任务完成时，请求的行为应已实现，相关检查通过或已说明剩余限制，最终差异只包含预期改动。定位失败并处理回归，单独列出受阻检查。测试及报告中只用虚构数据。
@@ -32,7 +33,7 @@ python -m pip check
 ./scripts/test.sh --python
 ```
 
-最后一条命令检查文档，运行 Ruff、服务端和 MCP pytest、五个离线 MCP 场景以及临时目录中的人格场景套件。macOS 剪贴板集成测试在 Mac 上执行。其他平台的 `./scripts/test.sh` 默认执行以上组合。macOS 默认运行 `--all`，还包含两套 Apple 完整测试和 Swift 契约验证。浏览器和 Docker 单独运行。
+最后一条命令检查文档，运行 Ruff、发布、服务端和 MCP 的 pytest、五个离线 MCP 场景以及临时目录中的人格场景套件。macOS 剪贴板集成测试在 Mac 上执行。其他平台的 `./scripts/test.sh` 默认执行以上组合。macOS 默认运行 `--all`，还包含两套 Apple 完整测试和 Swift 契约验证。浏览器和 Docker 单独运行。
 
 更新运行依赖时，修改[直接依赖版本](server/requirements-runtime.txt)，在 `server/` 中按[锁文件](server/requirements.lock)头部的命令重新生成锁文件，验证两个 Python 版本。复现提示性的依赖审计可安装 `pip-audit==2.10.1`，执行 `pip-audit --progress-spinner off --require-hashes --disable-pip -r server/requirements.lock`。该操作会查询外部公告服务。
 
@@ -40,7 +41,7 @@ python -m pip check
 
 使用 macOS 和 Xcode 26.3 及以上。iPhone 测试需要 iOS 26.2 及以上模拟器运行时。脚本默认使用 `/Applications/Xcode.app/Contents/Developer`，可用 `DEVELOPER_DIR` 指定其他路径。本机模拟器名称若与 `iPhone 17` 不同，请设置 `SECRETBOX_SIMULATOR`。可用 `SECRETBOX_DERIVED_DATA` 自定义构建目录。
 
-同步目录仅构建 `*.swift` 和应用的 `Assets.xcassets`，快照测试直接从源码目录读取基线。仅靠 Git 忽略规则无法阻止本地文件进入构建。新增应用资源时，检查 Debug 和 Release 两套配置，运行 `./scripts/build-macos.sh`。脚本在 `Contents/Resources` 中仅接受编译后的资源文件 `Assets.car` 和图标 `AppIcon.icns`，使用 `--archive` 时还会解压复核。确认需要新增资源后再同步调整检查。Mac 打包脚本还会拒绝包含 UI 测试开关、覆盖率插桩或本地源码路径的 Release 可执行文件。
+同步目录仅构建 `*.swift` 和应用的 `Assets.xcassets`，快照测试直接从源码目录读取基线。仅靠 Git 忽略规则无法阻止本地文件进入构建。新增应用资源时，检查 Debug 和 Release 两套配置，运行 `./scripts/build-macos.sh`。脚本在 `Contents/Resources` 中仅接受编译后的资源文件 `Assets.car` 和图标 `AppIcon.icns`，使用 `--archive` 时还会解压复核。确认需要新增资源后再同步调整[校验脚本](scripts/verify-macos.sh)。Mac 打包脚本还会拒绝包含 UI 测试开关、覆盖率插桩或本地源码路径的 Release 可执行文件。
 
 | `./scripts/test-macos.sh` 或 `./scripts/test-ios.sh` 后的参数 | 覆盖范围 |
 | --- | --- |
@@ -112,3 +113,15 @@ python3 scripts/test-deployment.py --root "$out/secretbox-server-test"
 ## 持续集成
 
 [文档工作流](.github/workflows/docs.yml)在拉取请求和推送到 `main` 时检查本地链接与导航。[CI](.github/workflows/ci.yml)跳过纯文档变更，验证 Python 版本矩阵、Chrome、Mac 单元及 ZIP 打包测试、MCP 剪贴板、Swift 契约，以及从可复现的服务端安装包部署。依赖审计提供提示。[Apple 夜间工作流](.github/workflows/nightly.yml)分别运行 Mac 功能测试、快照及 iOS 模拟器测试，快照比较失败时保留候选图。
+
+[发布工作流](.github/workflows/release.yml)复用相同的 CI 作业，使用带版本的文件名，加跑 Mac 界面与快照测试。在有 Xcode 的 Mac 上，可用新目录验证临时签名打包，保持签名凭据未设置。示例构建号 7 仅供本次本地测试使用。
+
+```sh
+out=$(mktemp -d)
+zip="$out/SecretBox-v1.0-beta7-macos-universal.zip"
+./scripts/build-macos.sh --universal --version 1.0 7 --archive "$zip" &&
+./scripts/package-macos.sh "$zip" 1.0 7 "$out" &&
+(cd "$out" && shasum -a 256 -c ./*.sha256)
+```
+
+离线测试模拟 GitHub 接口响应，覆盖重名草稿、标签移动、下载内容变化和无效来源证明。[手动演练](RELEASING.zh-CN.md#演练发布)会验证托管构建、文件传递和来源证明。最终发布与公开下载校验只在推送标签时执行。

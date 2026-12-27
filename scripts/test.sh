@@ -18,6 +18,7 @@ fi
 echo "Running $mode using $(python3 --version)"
 python3 scripts/check-docs.py
 python3 -m ruff check .
+python3 -m pytest -q scripts/test_release.py
 (cd server && unset SECRETBOX_TEST_DATABASE_URL && python3 -m pytest tests -q)
 (cd mcp-server && python3 -m pytest -q)
 SECRETBOX_KEYCHAIN_ACCOUNT=secretbox-fuzzy-eval python3 mcp-server/fuzzy_eval.py

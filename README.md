@@ -4,15 +4,24 @@
 
 **A local password manager for developers and operators on Mac and iPhone.** Turn a connection string into a searchable item, generate a password or copy a rotating verification code. Share a record reference with a trusted AI assistant when it needs to identify a service.
 
-[Get started](#get-started) · [Self-host](DEPLOYMENT.md) · [Connect an agent](mcp-server/README.md) · [Security](SECURITY.md) · [Roadmap](ROADMAP.md) · [Contribute](CONTRIBUTING.md)
+[Downloads](https://github.com/Linpengwei/SecretBox/releases) · [Get started](#get-started) · [Self-host](DEPLOYMENT.md) · [Connect an agent](mcp-server/README.md) · [Security](SECURITY.md) · [Roadmap](ROADMAP.md) · [Contribute](CONTRIBUTING.md)
 
-> **Source beta.** These instructions describe this checkout. [Older macOS builds](BETA_NOTES.md) may use a different login or server protocol. The project has no published independent security audit. Try it with invented credentials first.
+> **Beta.** Review the [upgrade notes](BETA_NOTES.md) before replacing a working installation. Older builds may use a different login or server protocol. The project has no published independent security audit. Try it with invented credentials first.
 
 ![The Mac vault with a service list and a selected object storage credential. The password is masked.](docs/screenshots/vault-main.png)
 
 ## Get started
 
-The Apple app works offline. It needs no server, provider key or AI client. Run commands from the repository root.
+The Apple app works offline without a server, provider key or AI client. For downloads, open [GitHub Releases](https://github.com/Linpengwei/SecretBox/releases) and choose a version with the files below under **Assets**. Use the same version of the client and server. The older `v1.0-beta6` DMG predates this packaging and server protocol.
+
+| Install | Download with its matching `.sha256` | Next step |
+| --- | --- | --- |
+| Mac with Apple silicon or Intel, macOS 26+ | `SecretBox-<tag>-macos-universal.dmg` | [Verify](RELEASING.md#verify-a-download), open the DMG and drag SecretBox into Applications. Eject the image and open the app. |
+| Optional private server | `secretbox-server-<tag>.tar.gz` | [Verify and unpack the kit](DEPLOYMENT.md#verify-a-server-bundle). Run `./scripts/secretbox up` from its directory. |
+
+Check the signing status in the release notes. An ad-hoc preview has no Apple notarization. If macOS blocks it, keep system protections on and build from reviewed source. The generated **Source code** archives are for contributors.
+
+### Build from source
 
 If you need a checkout, review the source on [GitHub](https://github.com/Linpengwei/SecretBox) and clone it.
 
@@ -26,9 +35,7 @@ cd SecretBox
 | macOS | macOS 26+, Xcode 26.3+ with initial setup complete | Run `./scripts/build-macos.sh`. Open the local build at the path printed by the script. |
 | iPhone | iOS 26.2+, Xcode 26.3+ on Mac | Open [SecretBox.xcodeproj](SecretBox/SecretBox.xcodeproj), select the **SecretBox** scheme, choose an iPhone simulator and press Run. A physical device needs a signing team. |
 
-The Mac script builds for the current CPU. It verifies the local ad-hoc signature, checks that the hardened runtime is on and rejects builds that allow debugger attachment. It leaves installed apps untouched. This build has no Developer ID notarization. Keep platform protections enabled. For a current signed release, check the status on the [distribution roadmap](ROADMAP.md#phase-6).
-
-To keep a local copy, run `./scripts/build-macos.sh --archive artifacts/SecretBox-macos-dev.zip`. The script verifies the app after extraction and creates a matching `.sha256` file. Choose a new filename for each build.
+The Mac script builds for the current CPU, verifies the local ad-hoc signature and hardened runtime, and leaves installed apps untouched. It does not notarize local builds. For an archive of both architectures and a checksum, run `./scripts/build-macos.sh --universal --archive artifacts/SecretBox-macos-dev.zip`. Choose a fresh filename each time.
 
 ### Save a first item
 
@@ -87,7 +94,7 @@ The adapter reads the Mac Keychain independently of the app lock. A client with 
 
 ### Run a private server
 
-For a **new installation**, use Bash, a local Docker Engine 28+ and Compose 2.20+. Existing installations need the [migration guide](DEPLOYMENT.md#migrate-an-older-server) first.
+For a **new installation**, use Bash, a local Docker Engine 28+ and Compose 2.20+. Run these commands from the [unpacked server kit](DEPLOYMENT.md#verify-a-server-bundle) or repository root. Existing installations need the [migration guide](DEPLOYMENT.md#migrate-an-older-server) first.
 
 ```sh
 ./scripts/secretbox doctor
@@ -104,7 +111,7 @@ The [deployment guide](DEPLOYMENT.md) covers a small server bundle with checksum
 
 ## Project
 
-- [Roadmap and acceptance criteria](ROADMAP.md) · [Beta history](BETA_NOTES.md) · [Security and reporting](SECURITY.md)
+- [Download verification and releases](RELEASING.md) · [Roadmap and acceptance criteria](ROADMAP.md) · [Beta history](BETA_NOTES.md) · [Security and reporting](SECURITY.md)
 - [Contributing](CONTRIBUTING.md) · [Code of conduct](CODE_OF_CONDUCT.md) · [Tests by change type](TESTING.md) · [Repository instructions](AGENTS.md)
 - [Apple app](SecretBox/SecretBox) · [FastAPI service](server/) · [MCP adapter](mcp-server/) · [Synthetic fixtures](testsets/) · [Frozen MAUI experiment](MAUI/README.md)
 

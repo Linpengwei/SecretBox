@@ -2,7 +2,11 @@
 
 # SecretBox upgrade notes
 
-## Current source, unreleased
+## Upgrading from v1.0-beta6 and earlier
+
+The earlier GitHub release is a client-only DMG. For the new format, choose matching Mac and server assets and [verify their origin](RELEASING.md#verify-a-download). Preserve the old app and data before upgrading. If the old build lacks a verified export, keep that installation intact and test the new build with synthetic data on a separate account. Cross-version Keychain access and physical-device recovery still need validation. Do not erase a vault to resolve an unexpected empty list or access prompt.
+
+Use a [separate restored project for server rollback](DEPLOYMENT.md#upgrade-and-roll-back). The legacy importer supports only copies made with the old default Compose keys. For custom keys, retain the original deployment and keys until you have tested a separate migration.
 
 - **Mac and iPhone** now ask for device authentication to unlock the vault. You can now [back up the local vault](README.md#back-up-a-local-vault) and verify the file and key before replacing a working install. A local vault stays on its device. Switching to a server does not copy or synchronize items.
 - **Self-hosted installations** now require an owner token. Upgrade clients and servers together. Save a consistent snapshot and retain the original keys before starting. Previous Compose data needs an [explicit migration](DEPLOYMENT.md#migrate-an-older-server). An empty new vault may mean that the project or volume changed.

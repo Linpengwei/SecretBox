@@ -1,0 +1,171 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Rehearse a version on main without creating a tag or publishing (e.g. v1.0-beta7)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    name: Check version and source
+    if: github.event_name == 'workflow_dispatch' || !github.event.deleted
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.plan.outputs.tag }}
+      version: ${{ steps.plan.outputs.version }}
+      team: ${{ steps.plan.outputs.team }}
+      mac: ${{ steps.plan.outputs.mac }}
+      server: ${{ steps.plan.outputs.server }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - id: plan
+        env:
+          REHEARSAL_VERSION: ${{ inputs.version }}
+          MACOS_TEAM_ID: ${{ vars.MACOS_TEAM_ID }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            [[ "$GITHUB_REF" == refs/heads/main ]] || { echo "Rehearse from main."; exit 1; }
+            tag=$REHEARSAL_VERSION
+          else
+            git merge-base --is-ancestor HEAD origin/main || { echo "Tag a commit on main."; exit 1; }
+            tag=$GITHUB_REF_NAME
+          fi
+          python3 scripts/release.py plan "$tag" >> "$GITHUB_OUTPUT"
+
+  test:
+    name: Build and test
+    needs: plan
+    uses: ./.github/workflows/ci.yml
+    with:
+      release_tag: ${{ needs.plan.outputs.tag }}
+      app_version: ${{ needs.plan.outputs.version }}
+
+  disk-image:
+    name: Package and mount the Mac installer
+    needs: [plan, test]
+    runs-on: macos-26
+    timeout-minutes: 55
+    environment:
+      name: macos-signing
+      deployment: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: secretbox-macos
+          path: input
+      - name: Verify ZIP, package and check the installed app
+        env:
+          TAG: ${{ needs.plan.outputs.tag }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          MACOS_TEAM_ID: ${{ needs.plan.outputs.team }}
+          MACOS_CERTIFICATE_BASE64: ${{ secrets.MACOS_CERTIFICATE_BASE64 }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          NOTARY_KEY_BASE64: ${{ secrets.NOTARY_KEY_BASE64 }}
+          NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
+        run: ./scripts/package-macos.sh "input/SecretBox-$TAG-macos-universal.zip" "$VERSION" "$GITHUB_RUN_NUMBER" output
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: secretbox-dmg
+          path: |
+            output/*.dmg
+            output/*.dmg.sha256
+          if-no-files-found: error
+          retention-days: 14
+
+  bundle:
+    name: Verify installers and attest provenance
+    needs: [plan, disk-image]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    env:
+      TAG: ${{ needs.plan.outputs.tag }}
+      MACOS_TEAM_ID: ${{ needs.plan.outputs.team }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: secretbox-dmg
+          path: dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: secretbox-server
+          path: dist
+      - name: Assemble the tested files and bilingual release notes
+        run: |
+          python3 scripts/release.py prepare "$TAG"
+          (cd dist && sha256sum -c SHA256SUMS)
+      - id: attest
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: dist/*
+          create-storage-record: false
+      - name: Verify the signed bundle against this workflow and revision
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUNDLE: ${{ steps.attest.outputs.bundle-path }}
+          MAC: ${{ needs.plan.outputs.mac }}
+          SERVER: ${{ needs.plan.outputs.server }}
+        run: |
+          cp "$BUNDLE" dist/provenance.json
+          for file in "$MAC" "$SERVER"; do
+            gh attestation verify "dist/$file" --repo "$GITHUB_REPOSITORY" --bundle dist/provenance.json \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
+              --source-digest "$GITHUB_SHA" --source-ref "$GITHUB_REF"
+          done
+          cat dist/SHA256SUMS >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: secretbox-${{ needs.plan.outputs.tag }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    name: Check the draft, publish and verify downloads
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [plan, bundle]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      attestations: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: secretbox-${{ needs.plan.outputs.tag }}
+          path: dist
+      - name: Publish only these verified assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          MACOS_TEAM_ID: ${{ needs.plan.outputs.team }}
+        run: python3 scripts/release.py publish "$TAG"

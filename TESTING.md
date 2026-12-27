@@ -15,6 +15,7 @@ Start at the affected behavior. Expand coverage when several clients share a for
 | Dashboard | Run `server/tests/test_dashboard.py` with pytest and the [Chrome flow](#browser-and-client-contracts). |
 | MCP permissions or setup | `(cd mcp-server && python -m pytest -q)`. Use the offline evaluation for search or tool changes. |
 | Capture or search | Exercise affected parsers, [synthetic scenarios and quality floors](#security-coverage). Check both positive and negative cases. |
+| Packaging or release automation | Run `python3 -m pytest -q scripts/test_release.py`. Build the affected package and [rehearse the workflow](RELEASING.md#rehearse-a-release) when changing publication. |
 | Shared API or storage | Run both sides and the [Swift contract](#browser-and-client-contracts). For server installation, migration or recovery work, also exercise [deployment](#deployment). |
 
 A task is complete when its requested behavior works, the relevant checks pass or remaining limitations are stated, and the final diff contains only intended changes. Diagnose failures and address regressions. Report any blocked checks separately. Keep real data out of all test runs and reports.
@@ -32,7 +33,7 @@ python -m pip check
 ./scripts/test.sh --python
 ```
 
-The last command checks local documentation, runs Ruff, server and MCP pytest, five offline MCP scenarios and the persona suite in temporary storage. The macOS pasteboard integration runs on Mac. `./scripts/test.sh` defaults to this set on other platforms. On macOS it defaults to `--all`, which also runs both full Apple suites and the Swift contract. Browser and Docker checks are separate.
+The last command checks local documentation, runs Ruff, release, server and MCP pytest, five offline MCP scenarios and the persona suite in temporary storage. The macOS pasteboard integration runs on Mac. `./scripts/test.sh` defaults to this set on other platforms. On macOS it defaults to `--all`, which also runs both full Apple suites and the Swift contract. Browser and Docker checks are separate.
 
 When updating runtime dependencies, edit [direct pins](server/requirements-runtime.txt) and regenerate [the lock](server/requirements.lock) from `server/` using the command at its top. Verify both Python versions. To reproduce the advisory audit, install `pip-audit==2.10.1` and run `pip-audit --progress-spinner off --require-hashes --disable-pip -r server/requirements.lock`. It queries an external advisory service.
 
@@ -40,7 +41,7 @@ When updating runtime dependencies, edit [direct pins](server/requirements-runti
 
 Use macOS with Xcode 26.3+ and the iOS 26.2+ simulator runtime for iPhone tests. The wrappers use `/Applications/Xcode.app/Contents/Developer` unless `DEVELOPER_DIR` is set. Set `SECRETBOX_SIMULATOR` to an installed simulator name if it differs from `iPhone 17`. Use `SECRETBOX_DERIVED_DATA` for a custom build directory.
 
-The synchronized folders contribute only `*.swift` files and the app’s `Assets.xcassets` catalog. Snapshot tests read baselines from the checkout. Git ignore rules alone cannot prevent local files from entering a build. When adding an app resource, review both target configurations and run `./scripts/build-macos.sh`. It accepts only `Assets.car` and `AppIcon.icns` under `Contents/Resources` and checks again after ZIP extraction with `--archive`. Update the check for an intentional new resource. The Mac packaging script also rejects UI-test switches, coverage instrumentation and the local source path in the Release executable.
+The synchronized folders contribute only `*.swift` files and the app’s `Assets.xcassets` catalog. Snapshot tests read baselines from the checkout. Git ignore rules alone cannot prevent local files from entering a build. When adding an app resource, review both target configurations and run `./scripts/build-macos.sh`. It accepts only `Assets.car` and `AppIcon.icns` under `Contents/Resources` and checks again after ZIP extraction with `--archive`. Update [the verifier](scripts/verify-macos.sh) for an intentional new resource. The Mac packaging script also rejects UI-test switches, coverage instrumentation and the local source path in the Release executable.
 
 | Mode after `./scripts/test-macos.sh` or `./scripts/test-ios.sh` | Coverage |
 | --- | --- |
@@ -112,3 +113,15 @@ This checks readiness, non-root execution, unauthenticated denial, audit isolati
 ## Continuous integration
 
 [Documentation](.github/workflows/docs.yml) checks local links and navigation on pull requests and pushes to `main`. [CI](.github/workflows/ci.yml) skips documentation-only changes. It tests the Python matrix, Chrome, Mac unit and ZIP packaging tests, MCP pasteboard, the Swift contract and installation from a reproducible server archive. The dependency audit is advisory. [Nightly Apple checks](.github/workflows/nightly.yml) run Mac functional tests, snapshots and the iOS simulator independently, retaining snapshot candidates when a comparison fails.
+
+[Release](.github/workflows/release.yml) calls the same CI jobs with versioned filenames, adding Mac UI and snapshot tests. For a local ad-hoc packaging check, use a fresh directory on a Mac with Xcode. Leave signing credentials unset. The example uses build number 7 only for this local test.
+
+```sh
+out=$(mktemp -d)
+zip="$out/SecretBox-v1.0-beta7-macos-universal.zip"
+./scripts/build-macos.sh --universal --version 1.0 7 --archive "$zip" &&
+./scripts/package-macos.sh "$zip" 1.0 7 "$out" &&
+(cd "$out" && shasum -a 256 -c ./*.sha256)
+```
+
+The offline tests simulate GitHub API responses for duplicate drafts, moving tags, changed downloads and invalid attestations. A [manual rehearsal](RELEASING.md#rehearse-a-release) checks hosted builds, transfer and attestation. The final publish and public download checks run only for tag pushes.

@@ -28,15 +28,20 @@ Apple 客户端可以独立使用。需要独立的服务器密码库、管理�
 
 ### 校验服务端安装包
 
-如果某个[发行版本](https://github.com/Linpengwei/SecretBox/releases)提供了服务端归档，从可信的发布页同时下载对应的 `.sha256` 文件。只有客户端的旧版没有此安装包。若从完整源码自行打包，运行 `python3 scripts/package-server.py --version dev` 后进入 `artifacts/`。使用其他版本时把下面的 `dev` 换成实际版本。
+在 [GitHub Releases](https://github.com/Linpengwei/SecretBox/releases) 的 **Assets** 中下载 `secretbox-server-<标签>.tar.gz` 和对应的 `.sha256`，放进新的目录。标签包含开头的 `v`。旧版 `v1.0-beta6` 只有 Mac 客户端。自行打包时，在仓库根目录运行 `python3 scripts/package-server.py --version dev`，进入 `artifacts/`，将下方标签设为 `tag=dev`。
+
+在下载目录中执行以下命令，把示例标签换成实际版本。macOS 请把 `sha256sum` 换成 `shasum -a 256`。校验失败时停止安装。校验和可检测文件损坏，还可以通过[构建来源证明](https://github.com/Linpengwei/SecretBox/blob/main/RELEASING.zh-CN.md#校验下载文件)核对来源和工作流。
 
 ```sh
-shasum -a 256 -c secretbox-server-dev.tar.gz.sha256
-tar -xzf secretbox-server-dev.tar.gz
-cd secretbox-server-dev
+tag=v1.0-beta7
+kit="secretbox-server-$tag"
+sha256sum -c "$kit.tar.gz.sha256" &&
+tar -xzf "$kit.tar.gz" &&
+cd "$kit" &&
+./scripts/secretbox doctor
 ```
 
-Linux 也可以用 `sha256sum -c`。校验失败时停止安装。校验和用于发现文件损坏，仍需独立确认发布来源。包中包含的是构建材料，Docker 首次构建仍需要网络。
+全新安装时，检查通过后运行 `./scripts/secretbox up`。安装包包含命令行工具、中英文部署文档、Compose 配置、公开服务端源码和锁定的构建依赖清单。Docker 首次构建需要联网。请保留解压目录，后续管理服务时会用到。已有安装请按[升级与回滚](#升级与回滚)操作。
 
 ## 运维与恢复
 

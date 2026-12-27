@@ -9,7 +9,7 @@ from urllib.parse import unquote, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 PAIRS = (
-    "README", "AGENTS", "ROADMAP", "TESTING", "DEPLOYMENT", "SECURITY", "CONTRIBUTING",
+    "README", "AGENTS", "ROADMAP", "TESTING", "DEPLOYMENT", "RELEASING", "SECURITY", "CONTRIBUTING",
     "BETA_NOTES", "CODE_OF_CONDUCT", "server/README", "mcp-server/README",
 )
 LINK = re.compile(r"\[[^\]]*\]\(\s*<?([^)\s>]+)>?(?:\s+\"[^\"]*\")?\s*\)")

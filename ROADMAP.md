@@ -11,7 +11,7 @@ SecretBox serves developers and operators who need to find the right credential 
 | [Phase 3](#phase-3) | Install and operate a private server, then scope access by identity | Single operator implemented, accounts planned | Threat model and upgrade path |
 | [Phase 4](#phase-4) | Use two devices without giving the server decryption keys | Planned | Phases 2 and 3 |
 | [Phase 5](#phase-5) | Approve which agent may use which credential | Adapter implemented, broker planned | Local key isolation and authenticated clients |
-| [Phase 6](#phase-6) | Install a verified release and migrate from another manager | Packaging in progress | Per-platform release evidence |
+| [Phase 6](#phase-6) | Install a verified release and migrate from another manager | Automated packaging and release checks, device testing in progress | Per-platform release evidence |
 
 **Next milestone.** A recoverable private beta. Prioritize cross-device recovery and migration, repeatable installation on a clean machine, and a verified release channel. A successful source build alone does not meet this milestone. Team sharing and automatic sync are separate work.
 
@@ -72,8 +72,10 @@ The [200 server scenarios](testsets/persona200/report.md) now pass first-paste c
 ### Distribution and adoption
 
 - [x] Build a verified local Mac ZIP and a minimal server archive from source. Verify archive checksums and test installation from extracted files in CI.
-- [ ] Provide signed release provenance, supported upgrade ranges, rollback notes and a private security contact. Validate the published files on a clean host.
-- [ ] Sign and notarize the Mac app with Developer ID. Test iPhone delivery with TestFlight and verify hardware authentication and camera permissions.
+- [x] [Build both installers and publish from a version tag](RELEASING.md). Check both Mac architectures, mount the DMG, verify the tested server archive, sign build provenance and compare draft assets and published downloads. Rehearse on main without publishing.
+- [x] Document the [upgrade boundary](BETA_NOTES.md), [server rollback](DEPLOYMENT.md#upgrade-and-roll-back) and [file verification](RELEASING.md#verify-a-download). Keep a public preview separate from Latest.
+- [ ] Configure Developer ID and verify a signed, notarized download on clean Apple silicon and Intel Macs. Validate migration and recovery with the published builds. Confirm a working private security contact.
+- [ ] Test iPhone delivery with TestFlight and verify hardware authentication and camera permissions.
 - [ ] Add import previews for common password managers, duplicate handling, item history and AutoFill. Schedule sharing UI after server authorization is proven.
 
 **Exit criteria.** A new user can verify, install, unlock, save, retrieve, upgrade and recover a test vault by following the public guide. Publish the tested platform matrix, known gaps and review status with the release.
