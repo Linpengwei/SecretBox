@@ -22,9 +22,20 @@ final class SecretBoxUITests: XCTestCase {
     /// Tap the center of the requested item once after the browser is active.
     private func openFromBrowserToolbar(_ id: String, in app: XCUIApplication) {
         #if os(iOS)
-        let button = app.navigationBars["SecretBox"].buttons[id]
-        XCTAssertTrue(button.wait(for: \.isHittable, toEqual: true, timeout: 8))
-        button.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        let bar = app.navigationBars["SecretBox"]
+        let button = bar.buttons[id]
+        // During launch XCTest can fail while asking a grouped item for its
+        // default activation point. Wait for the actual tap target instead.
+        let ready = NSPredicate { candidate, _ in
+            guard app.state == .runningForeground, bar.exists,
+                  let item = candidate as? XCUIElement, item.exists, item.isEnabled else { return false }
+            let frame = item.frame
+            guard !frame.isEmpty, !frame.isInfinite else { return false }
+            return bar.frame.contains(CGPoint(x: frame.midX, y: frame.midY))
+        }
+        wait(for: [expectation(for: ready, evaluatedWith: button)], timeout: 15)
+        // Hold through a few frames on slow simulators, just as activate(_:) does.
+        button.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).press(forDuration: 0.12)
         #else
         let button = app.buttons[id].firstMatch
         XCTAssertTrue(button.wait(for: \.isHittable, toEqual: true, timeout: 8))
@@ -344,10 +355,8 @@ final class SecretBoxUITests: XCTestCase {
     #endif
 
     func testQuickCaptureSheetCanOpen() throws {
-        let app = XCUIApplication()
-        app.launchEnvironment["SECRETBOX_UI_TEST"] = "1"
-        app.launchEnvironment["SECRETBOX_UI_TEST_AUTH"] = "logged_in"
-        app.launch()
+        let app = launchApp()
+        defer { app.terminate() }
 
         openFromBrowserToolbar("dashboard.capture", in: app)
 
